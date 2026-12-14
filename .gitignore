@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.cache/
+results/
+slurm_out/
+wandb/
+scripts/env.local.sh

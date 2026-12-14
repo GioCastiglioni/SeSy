@@ -1,0 +1,20 @@
+# PL-BCL: lamb * CE + mu * BCL. Two augmented views; anchors from the first, the context half from each view,
+# plus one prototype per class (classifier weights through their own head). Values of the PL-BCL config except
+# tau (0.1, as CoMM) and the sample sizes. loss=sesy uses the same tau and context and as many anchors in total.
+_target_: sesy.losses.objectives.PLBCLObjective
+ignore_index: ${dataset.ignore_index}
+num_classes: ${dataset.num_classes}
+lamb: 1.0
+mu: 0.3
+tau: 0.1
+hidden_dim: 512
+out_dim: 128
+n_anchors: 1024
+n_context: 4096
+views:
+  _target_: sesy.data.views.SegViews
+  scale: [0.2, 1.0]
+  ratio: [0.75, 1.3333333333333333]
+  hflip: 0.5
+  vflip: 0.5
+  noise_ratio: 0.02

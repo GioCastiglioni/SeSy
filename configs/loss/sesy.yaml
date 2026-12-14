@@ -1,0 +1,9 @@
+# SeSy (needs pipeline=sesy): lamb * CE + mu * mean over seasons of BCL. Anchors of each season from the first
+# view seen through that season's mask (n_anchors per season: 1024 in total, as loss=plbcl), the context from the
+# second view seen through the full mask, plus the prototypes. Everything else as loss=plbcl.
+defaults:
+  - plbcl
+  - _self_
+
+_target_: sesy.losses.objectives.SeSyObjective
+n_anchors: 256

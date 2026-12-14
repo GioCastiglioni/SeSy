@@ -1,0 +1,6 @@
+# lamb * cross entropy on the batch as it comes (no augmentation).
+_target_: sesy.losses.objectives.CEObjective
+ignore_index: ${dataset.ignore_index}
+lamb: 1.0
+label_smoothing: 0.0
+weight: null

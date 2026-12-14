@@ -1,0 +1,52 @@
+# python -m sesy.run gfm=<croma|terramind|dofa> pipeline=<ltae|sesy> loss=<ce|plbcl|sesy> [overrides]
+defaults:
+  - paths: default
+  - dataset: gb2_pastis_cached
+  - preprocessing: seg_default
+  - temporal: season_composite
+  - seasons: meteorological
+  - gfm: terramind
+  - pipeline: ltae
+  - loss: ce
+  - task: segmentation
+  - optimizer: adamw
+  - lr_scheduler: plateau
+  - _self_
+  - override hydra/job_logging: disabled
+  - override hydra/hydra_logging: disabled
+
+seed: 0
+deterministic: false
+device: auto
+batch_size: 8             # per process (per GPU)
+val_batch_size: ${batch_size}
+num_workers: 4
+val_num_workers: 4
+prefetch_factor: null
+val: true
+test: true                # score best.pth on the test split at the end
+
+finetune: false           # pipeline=ltae: also train the GFM
+unfreeze_at: 0            # finetune=true: GFM frozen for the first epochs (an epoch or a fraction of n_epochs)
+
+exp_name: null            # null: <timestamp>_<pipeline>-<loss>_<gfm>_<dataset>
+exp_dir: null
+resume: false
+
+use_wandb: false
+wandb_project: sesy
+
+ddp:
+  find_unused_parameters: false
+  sync_bn: true           # decoder BatchNorms become SyncBatchNorm under DDP
+  timeout_minutes: 30
+
+hydra:
+  run:
+    dir: .
+  sweep:
+    dir: ${paths.output_root}/multirun/${now:%Y%m%d_%H%M%S}
+    subdir: ${hydra.job.num}
+  output_subdir: null
+  job:
+    chdir: false

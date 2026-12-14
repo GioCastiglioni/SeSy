@@ -1,0 +1,20 @@
+# @package _global_
+# Baseline (PANGAEA multi-temporal protocol): the GFM encodes each season alone (S2 and S1 of the season together),
+# one L-TAE per pyramid level aggregates the seasons, UperNet decodes. finetune=true also trains the GFM.
+model: ${gfm}
+decoder:
+  _target_: sesy.decoders.per_date.PerDateDecoder
+  num_classes: ${dataset.num_classes}
+  aggregator: ltae
+  sensor_mode: paired
+  finetune: ${finetune}
+  channels: 512
+  pool_scales: [1, 2, 3, 6]
+  dropout: 0.0
+  ltae_n_head: 16
+  ltae_d_k: 4
+  ltae_d_model: null       # null = level channels (PANGAEA)
+  ltae_dropout: 0.2
+  positional_encoding: normal  # LTAE sinusoid of days since dataset.reference_date
+  reference_date: ${oc.select:dataset.reference_date,null}
+  encode_chunk: 128

@@ -1,0 +1,26 @@
+trainer:
+  _target_: sesy.engine.trainer.SegTrainer
+  _partial_: true
+  n_epochs: 80
+  steps_per_epoch: null
+  eval_interval: 1
+  log_interval: 10
+  precision: bf16
+  max_grad_norm: null
+  best_metric: mIoU     # macro; the checkpoint scored on test
+  wandb_metrics: [mIoU] # val/test scalars sent to wandb besides the loss (all of them stay in the log and test_metrics.json)
+  best_mode: null       # null = max (min for loss)
+  nan_check: log
+  time_budget_hours: null
+  use_wandb: ${oc.select:use_wandb,false}
+  wandb_project: ${oc.select:wandb_project,sesy}
+  wandb_name: null
+encoder_lr_scale: 1.0   # lr multiplier of the GFM parameters (pipeline=ltae, finetune=true)
+evaluator:
+  _target_: sesy.engine.evaluator.Evaluator
+  kind: segmentation
+  num_classes: ${dataset.num_classes}
+  ignore_index: ${oc.select:dataset.ignore_index,-1}
+  precision: ${task.trainer.precision}
+  max_steps: null
+  tile_size: ${oc.select:model.input_size,null}  # larger val/test images are tiled (sliding window)

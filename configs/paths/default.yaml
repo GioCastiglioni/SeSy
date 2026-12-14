@@ -1,0 +1,4 @@
+# Storage roots: $SESY_DATA, $SESY_OUTPUT and $SESY_WEIGHTS override the defaults.
+data_root: ${oc.env:SESY_DATA,${oc.env:HOME}/workspace/datasets}
+output_root: ${oc.env:SESY_OUTPUT,results}
+weights_root: ${oc.env:SESY_WEIGHTS,${oc.env:HOME}/workspace/models}
