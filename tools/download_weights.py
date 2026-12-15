@@ -1,7 +1,7 @@
 """Download the pretrained weights of the reference foundation models into <dest>/<name>/.
 
 Resumable and size-verified (complete files are skipped). Run it inside a job.
-  python tools/download_weights.py croma_base terramind_base dofa_base --dest "$SESY_WEIGHTS"
+  python tools/download_weights.py croma_base terramind_base dofa_base seamo --dest "$SESY_WEIGHTS"
 """
 
 import argparse
@@ -17,6 +17,7 @@ WEIGHTS = {
     "croma_base": [("antofuller/CROMA", "CROMA_base.pt")],
     "dofa_base": [("earthflow/DOFA", "DOFA_ViT_base_e100.pth")],
     "terramind_base": [("ibm-esa-geospatial/TerraMind-1.0-base", "TerraMind_v1_base.pt")],
+    "seamo": [("Moonboy12138/SeaMo", "SeaMo.pth")],  # backbone only
 }
 
 

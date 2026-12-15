@@ -1,0 +1,10 @@
+# SeaMo backbone (ViT-B/8, 128 px; S2 L2A 12 bands + S1 GRD in one transformer, pretrained on SSL4EO-S12 in four
+# seasons). The S2 order is SSL4EO-S12's: B1..B8A, B9, B11, B12.
+_target_: sesy.models.gfm.seamo.SeaMo
+input_bands:
+  optical: [B1, B2, B3, B4, B5, B6, B7, B8, B8A, B9, B11, B12]
+  sar: [VV, VH]
+input_size: 128
+weights: ${paths.weights_root}/seamo/SeaMo.pth
+output_layers: [3, 5, 7, 11]
+neck_scales: [4, 2, 1, 0.5]
