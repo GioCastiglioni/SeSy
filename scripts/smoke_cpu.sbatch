@@ -10,23 +10,29 @@
 #SBATCH --time=02:00:00
 
 # Two training steps and two validation / test batches of every gfm x pipeline x loss on CPU, with the real
-# weights and the PASTIS composites. Outputs go to a temporary directory that is removed at the end.
+# weights and the composites of DATASET (default gb2_pastis_cached); the :ft combinations train the GFM from the
+# first step. Outputs go to a temporary directory that is removed at the end.
 #   sbatch --account=<account> --comment="..." scripts/smoke_cpu.sbatch
 
 pwd; hostname; date
 source scripts/env.sh
 check_comment
 export CUDA_VISIBLE_DEVICES=""
-OUT=$(mktemp -d -p "$SESY_OUTPUT" smoke.XXXX)
+mkdir -p "$SESY_OUTPUT"
+OUT=$(mktemp -d -p "$SESY_OUTPUT" smoke.XXXX) || exit 1
 status=0
-for gfm in ${GFMS:-croma terramind dofa}; do
-    for combo in ltae:ce ltae:plbcl sesy:ce sesy:plbcl sesy:sesy; do
-        IFS=: read -r pipeline loss <<< "$combo"
-        echo "######## $gfm $pipeline $loss ($(date +%T))"
-        python -m sesy.run gfm=$gfm pipeline=$pipeline loss=$loss device=cpu batch_size=2 num_workers=2 \
+for gfm in ${GFMS:-croma terramind dofa seamo}; do
+    for combo in ${COMBOS:-ltae:ce ltae:plbcl ltae:sesy vit:ce vit:plbcl vit:sesy ltae:sesy:ft vit:sesy:ft}; do
+        IFS=: read -r pipeline loss ft <<< "$combo"
+        name=${gfm}_${pipeline}_${loss}${ft:+_ft}
+        stage=(finetune=false)
+        [ -n "$ft" ] && stage=(finetune=true unfreeze_at=0)
+        echo "######## $name ($(date +%T))"
+        python -m sesy.run dataset=${DATASET:-gb2_pastis_cached} gfm=$gfm pipeline=$pipeline loss=$loss "${stage[@]}" \
+            device=cpu batch_size=2 num_workers=2 \
             val_num_workers=2 task.trainer.n_epochs=1 task.trainer.steps_per_epoch=2 task.trainer.log_interval=1 \
-            task.evaluator.max_steps=2 exp_dir=$OUT/${gfm}_${pipeline}_${loss} || status=1
-        tail -3 $OUT/${gfm}_${pipeline}_${loss}/train.log 2>/dev/null
+            task.evaluator.max_steps=2 exp_dir=$OUT/$name || status=1
+        tail -1 $OUT/$name/train.log 2>/dev/null
     done
 done
 rm -rf "$OUT"
