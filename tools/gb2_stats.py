@@ -1,9 +1,9 @@
-"""Per-band mean / std / min / max of a GEO-Bench-2 dataset over evenly spaced train samples, in the
-band order the SeSy reader returns (so the output can be pasted into configs/dataset/gb2_*.yaml).
-Also prints the class distribution of the split for classification datasets.
+"""Per-band mean / std / min / max of a dataset config over evenly spaced train samples, in the band order the
+SeSy reader returns (so the output can be pasted into configs/dataset/<name>.yaml). Also prints the class
+distribution of the split: of the labels for classification, of the pixels of the read samples for segmentation.
 
 CPU only; PASTIS samples are ~20 MB each, so keep --n small.
-  CUDA_VISIBLE_DEVICES="" python tools/gb2_stats.py gb2_so2sat --n 2000
+  CUDA_VISIBLE_DEVICES="" python tools/gb2_stats.py mtlcc --n 1000
 """
 
 import argparse
@@ -29,7 +29,7 @@ def build(name: str, split: str, root_path: str | None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("name", help="config name, e.g. gb2_so2sat")
+    ap.add_argument("name", help="config name, e.g. mtlcc")
     ap.add_argument("--n", type=int, default=500, help="number of samples (evenly spaced over the split)")
     ap.add_argument("--split", default="train")
     ap.add_argument("--root-path", default=None)
@@ -37,9 +37,14 @@ def main(argv=None):
 
     ds = build(args.name, args.split, args.root_path)
     idx = np.unique(np.linspace(0, len(ds) - 1, min(args.n, len(ds))).round().astype(int))
-    acc = {}
+    acc, pixels = {}, np.zeros(ds.num_classes, np.int64)
     for i in idx:
-        for s, x in ds[int(i)]["image"].items():
+        sample = ds[int(i)]
+        target = np.asarray(sample["target"])
+        if target.ndim == 2:
+            t = target[(target >= 0) & (target < ds.num_classes)]
+            pixels += np.bincount(t.ravel(), minlength=ds.num_classes)
+        for s, x in sample["image"].items():
             x = x.double().flatten(1)  # [C, T*H*W]
             a = acc.setdefault(s, {"n": 0, "sum": 0.0, "sq": 0.0, "min": np.inf, "max": -np.inf})
             a["n"] += x.shape[1]
@@ -60,6 +65,9 @@ def main(argv=None):
         t = np.asarray(targets)
         dist = t.mean(0) if t.ndim == 2 else np.bincount(t, minlength=ds.num_classes) / len(t)
         print(f"distribution: [{', '.join(f'{float(v):.6f}' for v in dist)}]  # all {len(t)} {args.split} samples")
+    elif pixels.any():
+        dist = pixels / pixels.sum()
+        print(f"distribution: [{', '.join(f'{float(v):.6f}' for v in dist)}]  # pixels of the {len(idx)} samples")
 
 
 if __name__ == "__main__":

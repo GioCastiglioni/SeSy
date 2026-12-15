@@ -21,6 +21,8 @@ dependencies:
       # GEO-Bench-2 (.tortilla)
       - h5py==3.16.0
       - rasterio==1.4.4
+      # MTLCC (tile centres from UTM)
+      - pyproj==3.7.2
       # logging and tests
       - wandb==0.26.0
       - scikit-learn==1.8.0

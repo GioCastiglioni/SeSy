@@ -1,0 +1,59 @@
+# MTLCC (Russwurm & Koerner 2018; github.com/MarcCoru/MTLCC), a.k.a. MunichCrops: Sentinel-2 L1C series north of
+# Munich, 17 crop classes + unknown (ignored, as in the original evaluation) (sesy.data.datasets.mtlcc.MTLCC). Only
+# the 2016 series with the 2016 labels (2017 has a median of 15 dates per tile and other crops on the same fields).
+# Tiles of 480 m (48 x 48 px at 10 m); splits of the original code: train = train_fold0, val = test_fold0, test = eval.
+# Download (never automatic): data_IJGI18.zip from zenodo.org/record/5712933, unzipped under ${paths.data_root}.
+
+_target_: sesy.data.datasets.mtlcc.MTLCC
+dataset_name: MTLCC
+root_path: ${paths.data_root}/data_IJGI18
+tile_size: 480
+years: [2016]
+fold: 0
+calendar_year: null            # with several years: the year their dates are moved to (one L-TAE time encoding)
+download_url: null
+img_size: 48
+multi_modal: false
+fold_config: null
+support_test: true
+reference_date: "2016-01-01"
+
+sensors: ["optical"]
+max_frames: null
+
+ignore_index: 17
+num_classes: 18
+classes:
+  - Sugar beet
+  - Summer oat
+  - Meadow
+  - Rape
+  - Hop
+  - Winter spelt
+  - Winter triticale
+  - Beans
+  - Peas
+  - Potatoe              # spelling of classes.txt, checked by the reader
+  - Soybeans
+  - Asparagus
+  - Winter wheat
+  - Winter barley
+  - Winter rye
+  - Summer barley
+  - Maize
+  - Unknown
+# Pixels of 1000 evenly spaced 2016 train samples (tools/gb2_stats.py mtlcc --n 1000)
+distribution: [0.007119, 0.006305, 0.038621, 0.025193, 0.016014, 0.004750, 0.011659, 0.003209, 0.002616, 0.021547, 0.002789, 0.003874, 0.142733, 0.052301, 0.006319, 0.017264, 0.151656, 0.486031]
+
+# The 12 bands of TerraMind and CROMA (B10, cirrus, is in the tiles but left out).
+bands:
+  optical: ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B9", "B11", "B12"]
+# Raw values of every valid frame (clouds included) of the same 1000 train samples, as GEO-Bench-2 does for PASTIS.
+data_mean:
+  optical: [2896.42, 2656.81, 2443.08, 2463.88, 2724.77, 3591.25, 4026.41, 3886.42, 4225.86, 1707.4, 2421.42, 1751.18]
+data_std:
+  optical: [2196.66, 2259.51, 2101.29, 2392.87, 2358.22, 2102.85, 2076.14, 2023.6, 2062.51, 1417.53, 1401.15, 1257.49]
+data_min:
+  optical: [219, 1, 1, 1, 1, 2, 1, 26, 75, 36, 42, 4]
+data_max:
+  optical: [13522, 28000, 28000, 28000, 25551, 28002, 28002, 28000, 28003, 11269, 21782, 25300]

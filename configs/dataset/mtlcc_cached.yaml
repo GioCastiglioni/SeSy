@@ -1,0 +1,9 @@
+# MTLCC read from precomputed season composites (tools/composite_cache.py --dataset mtlcc): same splits, bands,
+# statistics and targets as mtlcc; use it only with temporal=season_composite. The cache is built for the
+# tile_size and years of mtlcc.yaml; another choice needs another cache_root.
+defaults:
+  - mtlcc
+  - _self_
+
+_target_: sesy.data.datasets.composites.SeasonComposites
+cache_root: ${paths.data_root}/mtlcc_composites

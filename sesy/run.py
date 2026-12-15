@@ -17,7 +17,7 @@ import hydra
 import torch
 import torch.nn as nn
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.utils.data import Dataset, IterableDataset
 
@@ -51,6 +51,22 @@ class TransformedDataset(Dataset):
 
 def _plain(node):
     return OmegaConf.to_container(node, resolve=True) if isinstance(node, DictConfig) else node
+
+
+def match_dataset_sensors(cfg: DictConfig) -> DictConfig:
+    """Drop from the GFM's input_bands the sensors the dataset does not provide, so a multimodal GFM runs on the
+    sensors at hand (CROMA on S2-only data: its optical ViT alone)."""
+    bands = cfg.gfm.get("input_bands")
+    if bands is None:
+        return cfg
+    sensors = list(cfg.dataset.get("sensors") or cfg.dataset.bands)
+    keep = {s: list(v) for s, v in bands.items() if s in sensors}
+    if not keep:
+        raise ValueError(f"the GFM reads {list(bands)}, the dataset provides {sensors}")
+    if len(keep) < len(bands):
+        with open_dict(cfg):
+            cfg.gfm.input_bands = keep
+    return cfg
 
 
 def build_preprocessor(cfg: DictConfig, split: str):
@@ -178,6 +194,7 @@ def build_trainer(cfg: DictConfig, device, world_size: int, exp_dir: str, logger
 
 
 def run(cfg: DictConfig, choices: dict | None = None) -> dict:
+    match_dataset_sensors(cfg)
     info = init_distributed(int((cfg.get("ddp") or {}).get("timeout_minutes", 30)),
                             cpu=str(cfg.get("device", "auto")) == "cpu")
     device = resolve_device(cfg, info)
