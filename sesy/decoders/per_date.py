@@ -1,5 +1,6 @@
 """Per-date decoder (PANGAEA multi-temporal protocol): every valid date is encoded alone, the per-date maps
-[B, T, C, h, w] are aggregated over T per pyramid level, and the result feeds UperNet.
+[B, T, C, h, w] are aggregated over T per pyramid level, and the result feeds UperNet. Season masks restrict the
+aggregation to the dates of the kept seasons (the GFM runs once for all masks).
 
 Aggregators (all ignore invalid frames): 'ltae' (one LTAE2d per level; date code 'normal' = days since the
 dataset's `reference_date`, 'doy' or None), 'linear' (nn.Linear(n_frames, 1), PANGAEA) and 'mean'."""
@@ -10,9 +11,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from sesy.constants import DAYS_PER_YEAR, SENSORS
+from sesy.constants import DAYS_PER_YEAR, N_SLOTS, SENSORS
 from sesy.decoders.neck import Feature2Pyramid
-from sesy.decoders.upernet import EncoderDecoder, UperNetHead, spatial_size
+from sesy.decoders.upernet import EncoderDecoder, UperNetHead, mask_groups, spatial_size
 from sesy.models.ltae import LTAE2d
 
 
@@ -175,8 +176,8 @@ class PerDateDecoder(EncoderDecoder):
                     else self.encode(p, out="features")) for p in parts]
         return [torch.cat(level, 0) for level in zip(*res)] if len(res) > 1 else res[0]
 
-    def temporal_features(self, x: dict) -> list:
-        """Aggregated per-level features [B, C_l, h_l, w_l]."""
+    def per_date_features(self, x: dict):
+        """Per-level maps [B, T, C_l, h_l, w_l], valid [B, T], date code [B, T] and season slot [B, T] (-1: none)."""
         normal = self.positional_encoding == "normal"
         calls, T, valid, time = split_dates(x, self.sensor_mode, "days" if normal else "doy")
         if not calls:
@@ -193,13 +194,40 @@ class PerDateDecoder(EncoderDecoder):
             time = torch.where(valid, time - self.reference_days, torch.zeros_like(time))
         else:
             time = time * DAYS_PER_YEAR
+        season = torch.stack([x["slot"][s] for s in _ordered_sensors(x["frames"])]).amax(0)
+        return grids, valid, time, season
+
+    def temporal_features(self, x: dict) -> list:
+        """Aggregated per-level features [B, C_l, h_l, w_l]."""
+        grids, valid, time, _ = self.per_date_features(x)
         return self.aggregator(grids, valid, time)
 
-    def decode_features(self, x: dict, masks=None) -> torch.Tensor:
-        """UperNet features before the classifier [B, channels, h, w]."""
-        if masks is not None:
-            raise ValueError("the per-date decoder has no season masks")
-        return self.head.features(self.neck(self.temporal_features(x)))
+    def decode_features(self, x: dict, masks=None, bn_groups=None) -> torch.Tensor:
+        """UperNet features before the classifier: [B, channels, h, w], or [K * B, ...] mask-major for season masks
+        [K, 4] (S, A, W, P). A mask keeps the dates of its seasons; the others are zeroed and padded, like missing
+        dates, so the L-TAE input normalisation sees nothing of them. A sample with none of the kept seasons keeps all
+        its dates: its maps stay finite but mean nothing (the caller ignores them). bn_groups: numbers of consecutive
+        masks aggregated and decoded in separate calls (separate BatchNorm batch statistics)."""
+        if masks is None:
+            if bn_groups:
+                raise ValueError("bn_groups needs masks")
+            return self.head.features(self.neck(self.temporal_features(x)))
+        grids, valid, time, season = self.per_date_features(x)
+        masks = torch.as_tensor(masks).to(valid.device, torch.bool)
+        if masks.dim() != 2 or masks.shape[1] != N_SLOTS:
+            raise ValueError(f"masks must be [K, {N_SLOTS}], got {tuple(masks.shape)}")
+        keep = masks[:, season.clamp(min=0)] & valid  # [K, B, T]
+        keep = torch.where(keep.any(-1, keepdim=True), keep, valid.expand_as(keep))
+        B, T = valid.shape
+        out, start = [], 0
+        for g in mask_groups(masks.shape[0], bn_groups):
+            k = keep[start:start + g].reshape(g * B, T)
+            maps = [f.repeat(g, *[1] * (f.dim() - 1)) * k.view(g * B, T, *[1] * (f.dim() - 2)).to(f.dtype)
+                    for f in grids]
+            agg = self.aggregator(maps, k, time.repeat(g, 1))
+            out.append(self.head.features(self.neck(agg)))
+            start += g
+        return torch.cat(out)
 
     def forward(self, x: dict, output_size=None) -> torch.Tensor:
         logits = self.head.classify(self.decode_features(x))

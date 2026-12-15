@@ -14,7 +14,7 @@ from sesy.engine.optim import (PlateauScheduler, build_optimizer, build_schedule
                                multistep_with_warmup, param_groups)
 from sesy.engine.trainer import SegTrainer
 from sesy.losses.objectives import CEObjective, SeSyObjective
-from tests.helpers import BANDS, IGNORE, K, make_target, tiny_ltae, tiny_sesy
+from tests.helpers import BANDS, IGNORE, K, make_target, tiny_ltae, tiny_vit
 
 CPU = torch.device("cpu")
 
@@ -38,9 +38,9 @@ class TinyComposites(Dataset):
                              **{s: dict(meta) for s in BANDS}}}
 
 
-def build_trainer(tmp_path, pipeline="sesy", loss="ce", finetune=False, n_epochs=2, resume=False, **kw):
+def build_trainer(tmp_path, pipeline="vit", loss="ce", finetune=False, n_epochs=2, resume=False, **kw):
     torch.manual_seed(0)
-    dec = tiny_sesy() if pipeline == "sesy" else tiny_ltae(finetune=finetune)
+    dec = tiny_vit(finetune=finetune) if pipeline == "vit" else tiny_ltae(finetune=finetune)
     if loss == "ce":
         obj = CEObjective(dec, IGNORE)
     else:
@@ -94,6 +94,25 @@ def test_staged_finetune_freezes_then_trains_the_gfm(tmp_path):
     assert any(not torch.equal(v, gfm0[k]) for k, v in t.decoder.encoder.state_dict().items())
     with pytest.raises(ValueError):
         build_trainer(tmp_path / "x", pipeline="ltae", finetune=False, unfreeze_at=1)
+
+
+def test_sesy_staged_finetune_trains_the_fusion_throughout_and_the_gfm_after_unfreezing(tmp_path):
+    t = build_trainer(tmp_path, pipeline="vit", loss="sesy", finetune=True, n_epochs=2, unfreeze_at=1)
+    enc = t.decoder.encoder
+    gfm0 = [p.clone() for p in enc.gfm.parameters()]
+    fusion0 = enc.fusion.blocks[0].attn.qkv.weight.clone()
+    t._set_stage(0)
+    assert not enc.gfm.training and enc.fusion.training
+    t.train_epoch(0)
+    assert all(torch.equal(a, b) for a, b in zip(gfm0, enc.gfm.parameters()))
+    assert not torch.equal(fusion0, enc.fusion.blocks[0].attn.qkv.weight)
+    t._set_stage(1)
+    assert enc.gfm_trainable and enc.gfm.training
+    t.train_epoch(1)
+    assert any(not torch.equal(a, b) for a, b in zip(gfm0, enc.gfm.parameters()))
+    t.save(ckpt.LAST, 2)
+    keys = torch.load(tmp_path / "last.pth", weights_only=False)["model"].keys()
+    assert any(k.startswith("decoder.encoder.gfm_net.") for k in keys)
 
 
 # ----------------------------------------------------------------------------- metrics

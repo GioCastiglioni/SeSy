@@ -4,9 +4,9 @@ own heads, and `forward(x, target)` returns {"loss": ..., and detached terms for
 ce:     lamb * CE(x0), x0 the batch as it comes (no augmentation).
 plbcl:  lamb * CE(x0) + mu * BCL, PL-BCL: two augmented views x1, x2; anchors from x1, the context half from x1
         (disjoint from the anchors) and half from x2, plus one prototype per class.
-sesy:   lamb * CE(x0) + mu * mean_k BCL_k: anchors of season k from x1 seen through the season-k mask (only
-        samples with data in season k), the context from x2 seen through the full mask, plus the prototypes
-        (cross-view only).
+sesy:   lamb * CE(x0) + mu * mean_m BCL_m over the masks m = S, A, W, P, full: anchors from x0 (the segmented
+        view, all seasons), split evenly across the masks; the context of mask m from one augmented view x1 seen
+        through mask m (only samples with data in a season of m), plus the prototypes.
 Prototypes are h(w_c), w_c the classifier weights of class c (the ignored class has none); pixel embeddings are
 g(F) with F the UperNet features bilinearly upsampled to the target size, as in PL-BCL.
 """
@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.modules.batchnorm import _BatchNorm
 
-from sesy.constants import N_SLOTS, SEASON_ABBR
+from sesy.constants import N_SLOTS
 from sesy.losses.bcl import BCLProj, balanced_supcon, sample_pixels
 from sesy.models.sesy import season_masks
 from sesy.utils.softmax import cross_entropy
@@ -119,30 +119,38 @@ class PLBCLObjective(_BCLObjective):
 
 
 class SeSyObjective(_BCLObjective):
-    """The season-masked pass does not update the decoder's BatchNorm running statistics: evaluation only sees
-    all seasons, and the single-season features follow another distribution."""
+    """n_anchors pixels of x0 split evenly across the five masks (205, 205, 205, 205, 204 for 1024); each mask term
+    has its own context of n_context pixels. The masked passes of x1 do not update the decoder's BatchNorm running
+    statistics (evaluation only sees x0-like inputs), and its single-season masks and its full mask are decoded
+    with separate batch statistics."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.masks = season_masks()
+        self.masks = torch.cat([season_masks(), torch.ones(1, N_SLOTS, dtype=torch.bool)])
 
     def forward(self, x: dict, target: torch.Tensor) -> dict:
-        ce = self.segmentation_loss(x, target)
-        x1, t1 = self.views(x, target)
-        x2, t2 = self.views(x, target)
         size = target.shape[-2:]
         B = target.shape[0]
-        z2 = self.embed(self.decoder.decode_features(x2), size)
-        context, context_labels = self.sample(z2, t2, self.n_context)
+        f0 = self.decoder.decode_features(x)
+        logits = F.interpolate(self.decoder.head.classify(f0), size=size, mode="bilinear", align_corners=False)
+        ce = self.ce(logits, target)
+        anchors, anchor_labels = self.sample(self.embed(f0, size), target, self.n_anchors)
+        x1, t1 = self.views(x, target)
+        K = self.masks.shape[0]
         with frozen_bn_stats(self.decoder):
-            z1 = self.embed(self.decoder.decode_features(x1, masks=self.masks), size)
+            z1 = self.embed(self.decoder.decode_features(x1, masks=self.masks, bn_groups=[K - 1, 1]), size)
         seasons = torch.arange(N_SLOTS, device=t1.device)
         present = torch.stack([(sl[:, :, None] == seasons).any(1) for sl in x1["slot"].values()]).any(0)
-        terms = {}
-        for k, name in enumerate(SEASON_ABBR):
-            tk = torch.where(present[:, k, None, None], t1, torch.full_like(t1, self.ignore_index))
-            anchors, labels = self.sample(z1[k * B:(k + 1) * B], tk, self.n_anchors)
-            if labels.numel():
-                terms[name] = self.bcl(anchors, labels, context, context_labels)
-        bcl = torch.stack(list(terms.values())).mean() if terms else z1.sum() * 0.0
+        n = anchors.shape[0]
+        terms, start = [], 0
+        for k in range(K):
+            m = n // K + int(k < n % K)
+            a, al = anchors[start:start + m], anchor_labels[start:start + m]
+            start += m
+            keep = (present & self.masks[k].to(present.device)).any(1)
+            tk = torch.where(keep[:, None, None], t1, torch.full_like(t1, self.ignore_index))
+            context, context_labels = self.sample(z1[k * B:(k + 1) * B], tk, self.n_context)
+            if al.numel() and context_labels.numel():
+                terms.append(self.bcl(a, al, context, context_labels))
+        bcl = torch.stack(terms).mean() if terms else z1.sum() * 0.0
         return {"loss": self.lamb * ce + self.mu * bcl, "ce": ce.detach(), "bcl": bcl.detach()}

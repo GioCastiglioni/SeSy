@@ -16,10 +16,18 @@ def spatial_size(x: dict) -> tuple[int, int]:
     return tuple(next(iter(x["frames"].values())).shape[-2:])
 
 
+def mask_groups(n_masks: int, bn_groups=None) -> list[int]:
+    groups = [int(g) for g in bn_groups] if bn_groups else [n_masks]
+    if sum(groups) != n_masks:
+        raise ValueError(f"bn_groups {groups} do not add up to the {n_masks} masks")
+    return groups
+
+
 class EncoderDecoder(nn.Module):
     """Holds an encoder (`encoder(x, masks=None, out="features")`) and applies the freezing policy.
 
-    finetune=False: the encoder parameters are frozen and the encoder runs in eval mode.
+    finetune=False: the encoder parameters are frozen (`encoder.freeze` decides which, e.g. only the GFM of the
+    SeSy encoder) and an encoder left without trainable parameters runs in eval mode.
     groups: optional season names (encoder.group_names) to keep; the encoder then sees that single mask instead
     of the full one. `set_encoder_frozen` switches between both policies during training (staged fine-tuning).
     """
@@ -56,7 +64,7 @@ class EncoderDecoder(nn.Module):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if not self.finetune:
+        if not self.encoder_has_trainable:
             self.encoder.eval()
         return self
 
@@ -136,12 +144,21 @@ class UperNet(EncoderDecoder):
         self.head = UperNetHead(in_channels, channels, num_classes, pool_scales, dropout)
         self.num_classes = num_classes
 
-    def decode_features(self, x: dict, masks=None) -> torch.Tensor:
-        """UperNet features before the classifier [K * B, channels, h, w] (K masks, mask-major)."""
+    def decode_features(self, x: dict, masks=None, bn_groups=None) -> torch.Tensor:
+        """UperNet features before the classifier [K * B, channels, h, w] (K masks, mask-major). bn_groups: numbers
+        of consecutive masks whose neck and head run in separate calls (separate BatchNorm batch statistics)."""
         feats = self.encode(x, out="features", masks=masks)
         if self.in_proj is not None:
             feats = [p(f) for p, f in zip(self.in_proj, feats)]
-        return self.head.features(self.neck(feats))
+        if not bn_groups:
+            return self.head.features(self.neck(feats))
+        groups = mask_groups(sum(bn_groups), bn_groups)
+        B = feats[0].shape[0] // sum(groups)
+        out, start = [], 0
+        for g in groups:
+            out.append(self.head.features(self.neck([f[start * B:(start + g) * B] for f in feats])))
+            start += g
+        return torch.cat(out)
 
     def forward(self, x: dict, output_size=None) -> torch.Tensor:
         logits = self.head.classify(self.decode_features(x))

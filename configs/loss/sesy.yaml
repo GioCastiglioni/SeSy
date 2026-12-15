@@ -1,9 +1,9 @@
-# SeSy (needs pipeline=sesy): lamb * CE + mu * mean over seasons of BCL. Anchors of each season from the first
-# view seen through that season's mask (n_anchors per season: 1024 in total, as loss=plbcl), the context from the
-# second view seen through the full mask, plus the prototypes. Everything else as loss=plbcl.
+# SeSy (pipeline ltae or vit): lamb * CE(x0) + mu * mean of BCL over the masks S, A, W, P and full. Anchors: n_anchors
+# pixels of x0, the view that is segmented (1024 as loss=plbcl, split 205 x 4 + 204 across the masks). Context of
+# each mask: n_context pixels of one augmented view seen through that mask, plus the prototypes. Everything else as
+# loss=plbcl.
 defaults:
   - plbcl
   - _self_
 
 _target_: sesy.losses.objectives.SeSyObjective
-n_anchors: 256

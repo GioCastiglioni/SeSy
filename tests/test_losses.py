@@ -1,3 +1,5 @@
+import copy
+
 import pytest
 import torch
 import torch.nn as nn
@@ -6,7 +8,8 @@ import torch.nn.functional as F
 from sesy.data.views import SegViews
 from sesy.losses.bcl import BCLProj, balanced_supcon, sample_pixels
 from sesy.losses.objectives import CEObjective, PLBCLObjective, SeSyObjective, frozen_bn_stats
-from tests.helpers import IGNORE, K, make_target, make_x, tiny_ltae, tiny_sesy
+from sesy.models.sesy import season_masks
+from tests.helpers import IGNORE, K, make_target, make_x, tiny_ltae, tiny_vit
 
 
 def plbcl_reference(anchors, a_lab, pool, p_lab, num_classes, tau):
@@ -86,10 +89,10 @@ def objective(kind, decoder):
     return (PLBCLObjective if kind == "plbcl" else SeSyObjective)(decoder, **common)
 
 
-@pytest.mark.parametrize("pipeline,kind", [("ltae", "ce"), ("ltae", "plbcl"), ("sesy", "ce"), ("sesy", "plbcl"),
-                                           ("sesy", "sesy")])
+@pytest.mark.parametrize("pipeline,kind", [("ltae", "ce"), ("ltae", "plbcl"), ("ltae", "sesy"), ("vit", "ce"),
+                                           ("vit", "plbcl"), ("vit", "sesy")])
 def test_objectives_train_every_parameter(pipeline, kind):
-    dec = tiny_sesy() if pipeline == "sesy" else tiny_ltae()
+    dec = tiny_vit() if pipeline == "vit" else tiny_ltae()
     obj = objective(kind, dec).train()
     out = obj(make_x(), make_target())
     out["loss"].backward()
@@ -103,16 +106,60 @@ def test_objectives_train_every_parameter(pipeline, kind):
 
 def test_sesy_masked_pass_leaves_the_running_statistics_to_the_full_views():
     torch.manual_seed(0)
-    dec = tiny_sesy()
+    dec = tiny_vit()
     obj = objective("sesy", dec).train()
     bn = next(m for m in dec.modules() if isinstance(m, nn.BatchNorm2d))
     calls = []
     bn.register_forward_pre_hook(lambda m, a: calls.append((m.momentum, a[0].shape[0])))
     obj(make_x(B=2), make_target(B=2))
-    assert calls == [(0.1, 2), (0.1, 2), (0.0, 8)]  # x0, x2, then x1 through the 4 season masks
+    assert calls == [(0.1, 2), (0.0, 8), (0.0, 2)]  # x0, then x1 through the 4 season masks and the full mask
 
 
-def test_sesy_objective_needs_season_masks():
-    obj = objective("sesy", tiny_ltae()).train()
-    with pytest.raises(ValueError):
-        obj(make_x(), make_target())
+def test_sesy_anchors_come_from_the_segmented_view_split_across_the_five_masks():
+    torch.manual_seed(0)
+    obj = SeSyObjective(tiny_vit(), ignore_index=IGNORE, num_classes=K, views=SegViews(), hidden_dim=32,
+                        out_dim=8, n_anchors=1024, n_context=64).train()
+    x, target = make_x(B=2), make_target(B=2)
+    seen, embedded = [], []
+    bcl, embed = obj.bcl, obj.embed
+    obj.bcl = lambda a, al, c, cl: seen.append((a.shape[0], c.shape[0])) or bcl(a, al, c, cl)
+    obj.embed = lambda f, size: embedded.append(f.shape[0]) or embed(f, size)
+    out = obj(x, target)
+    assert seen == [(205, 64)] * 4 + [(204, 64)] and torch.isfinite(out["loss"])
+    assert embedded == [2, 10]  # x0 (anchors), then x1 through the 5 masks (context)
+
+
+def test_ltae_full_mask_matches_the_unmasked_decoder():
+    dec = tiny_ltae().eval()
+    x = make_x()
+    with torch.no_grad():
+        a = dec.decode_features(x)
+        b = dec.decode_features(x, masks=torch.ones(1, 4, dtype=torch.bool))
+    assert torch.allclose(a, b, atol=1e-5)
+
+
+def test_ltae_season_mask_ignores_the_other_seasons():
+    dec = tiny_ltae().eval()
+    x, y = make_x(), make_x(seed=5)
+    for s in x["frames"]:  # same summer (slot 0), different other seasons
+        y["frames"][s][:, :, 0] = x["frames"][s][:, :, 0]
+    m = torch.cat([season_masks(["S"]), season_masks(["A"])])
+    with torch.no_grad():
+        a, b = dec.decode_features(x, masks=m, bn_groups=[1, 1]), dec.decode_features(y, masks=m, bn_groups=[1, 1])
+        assert torch.allclose(a[:2], b[:2], atol=1e-5) and not torch.allclose(a[2:], b[2:], atol=1e-3)
+        assert not torch.allclose(dec.decode_features(x), dec.decode_features(y), atol=1e-3)
+
+
+def test_ltae_sesy_masked_passes_leave_the_running_statistics_to_x0():
+    torch.manual_seed(0)
+    dec = tiny_ltae()
+    ref = copy.deepcopy(dec).train()
+    obj = objective("sesy", dec).train()
+    x, target = make_x(), make_target()
+    torch.manual_seed(1)
+    obj(x, target)
+    torch.manual_seed(1)
+    ref.decode_features(x)
+    bns = lambda m: [b for b in m.modules() if isinstance(b, nn.modules.batchnorm._BatchNorm)]
+    assert bns(dec) and all(torch.allclose(a.running_mean, b.running_mean) and torch.allclose(a.running_var, b.running_var)
+                            for a, b in zip(bns(dec), bns(ref)))

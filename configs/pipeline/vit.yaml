@@ -1,7 +1,7 @@
 # @package _global_
-# SeSy: the frozen GFM encodes each season (S2 and S1 of the season together), a ViT-T trained from scratch fuses
-# the seasons under season masks, its layers form the pyramid (a 1x1 conv per level to in_proj channels) and
-# UperNet decodes. The GFM always stays frozen; `finetune` does not apply.
+# ViT fusion: the GFM encodes each season (S2 and S1 of the season together), a ViT trained from scratch fuses the
+# seasons under season masks, its layers form the pyramid (a 1x1 conv per level to in_proj channels) and UperNet
+# decodes; only the last GFM level is used. The ViT always trains; finetune=true also trains the GFM (frozen for the first unfreeze_at).
 model:
   _target_: sesy.models.sesy.SeSyEncoder
   gfm: ${gfm}
@@ -16,11 +16,12 @@ model:
     grad_checkpointing: false
   pyramid_layers: null     # null = evenly spaced, [2, 5, 8, 11] for depth 12
   encode_chunk: null       # run the GFM on chunks of this many season images
+  finetune_gfm: ${finetune}
 decoder:
   _target_: sesy.decoders.upernet.UperNet
   num_classes: ${dataset.num_classes}
   channels: 512
-  finetune: true           # trains the ViT-T
+  finetune: ${finetune}    # the GFM only (SeSyEncoder.freeze)
   pool_scales: [1, 2, 3, 6]
   dropout: 0.0
   groups: null             # e.g. [S]: train and evaluate on that season only

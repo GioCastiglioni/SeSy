@@ -17,8 +17,9 @@ def tiny_gfm(size: int = 32) -> TerraMind:
     return TerraMind(BANDS, input_size=size, dim=32, depth=4, num_heads=2, output_layers=[0, 1, 2, 3])
 
 
-def tiny_sesy(size: int = 32, finetune: bool = True, groups=None) -> UperNet:
-    enc = SeSyEncoder(tiny_gfm(size), BANDS, size, {"preset": "vit_t", "width": 32, "depth": 4, "heads": 2})
+def tiny_vit(size: int = 32, finetune: bool = False, groups=None) -> UperNet:
+    enc = SeSyEncoder(tiny_gfm(size), BANDS, size, {"preset": "vit_t", "width": 32, "depth": 4, "heads": 2},
+                      finetune_gfm=finetune)
     return UperNet(enc, num_classes=K, channels=16, finetune=finetune, groups=groups, in_proj=24)
 
 

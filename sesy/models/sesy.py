@@ -1,5 +1,5 @@
-"""SeSy encoder: a frozen mono-temporal GFM encodes each season (S2 and S1 of that season together), a ViT fuses
-the seasons kept by a mask, and the ViT layers form the dense pyramid.
+"""SeSy encoder: a mono-temporal GFM encodes each season (S2 and S1 of that season together), a ViT fuses the
+seasons kept by a mask, and the ViT layers form the dense pyramid.
 
 Season masks are BoolTensor [K, 4] over (S, A, W, P). `forward(x, masks)` returns, per pyramid layer, the maps of
 every mask stacked mask-major: [K * B, 4 * D, h, w], the D channels of season u at [u * D, (u + 1) * D) and zero
@@ -31,18 +31,26 @@ def season_masks(seasons=None) -> torch.Tensor:
 
 
 class SeSyEncoder(nn.Module):
-    """gfm: an instantiated single-date GFM (sesy.models.gfm). It is frozen, runs in eval mode under no_grad and is
-    kept outside parameters() and state_dict() (rebuilt from its weights). Its last feature level goes through a
-    1x1 conv to the ViT width, plus 2-D sin-cos positions and a learned season embedding."""
+    """gfm: an instantiated single-date GFM (sesy.models.gfm). Its last feature level goes through a 1x1 conv to the
+    ViT width, plus 2-D sin-cos positions and a learned season embedding.
+
+    finetune_gfm=False: the GFM is frozen, runs in eval mode under no_grad and is kept outside parameters() and
+    state_dict() (rebuilt from its weights). finetune_gfm=True: the GFM is a submodule; `freeze` freezes and
+    unfreezes it (staged fine-tuning). The fusion, converter and embeddings always train."""
 
     group_names = SEASON_ABBR
 
     def __init__(self, gfm: nn.Module, input_bands: dict, input_size: int, fusion: dict,
-                 pyramid_layers: list[int] | None = None, encode_chunk: int | None = None):
+                 pyramid_layers: list[int] | None = None, encode_chunk: int | None = None,
+                 finetune_gfm: bool = False):
         super().__init__()
-        gfm.eval()
+        self.finetune_gfm = bool(finetune_gfm)
         gfm.requires_grad_(False)
-        self._gfm = [gfm]
+        if self.finetune_gfm:
+            self.gfm_net = gfm
+        else:
+            self._gfm = [gfm]
+        gfm.eval()
         self.input_bands = {s: list(b) for s, b in input_bands.items()}
         self.input_size = int(input_size)
         self.encode_chunk = int(encode_chunk) if encode_chunk else None
@@ -59,34 +67,47 @@ class SeSyEncoder(nn.Module):
         self.output_dims = [N_SLOTS * D] * len(self.pyramid_layers)
         self.neck_scales = [NECK_SCALES[int(len(NECK_SCALES) * i / len(layers))] for i in range(len(layers))]
         n = sum(p.numel() for p in gfm.parameters())
-        log.info(f"SeSy encoder: frozen {type(gfm).__name__} ({n / 1e6:.1f}M parameters, outside the state dict), "
+        where = "fine-tuned" if self.finetune_gfm else "frozen, outside the state dict"
+        log.info(f"SeSy encoder: {type(gfm).__name__} ({n / 1e6:.1f}M parameters, {where}), "
                  f"fusion {self.fusion.depth} x {D}, pyramid layers {self.pyramid_layers}")
 
     @property
     def gfm(self) -> nn.Module:
-        return self._gfm[0]
+        return self.gfm_net if self.finetune_gfm else self._gfm[0]
+
+    @property
+    def gfm_trainable(self) -> bool:
+        return self.finetune_gfm and any(p.requires_grad for p in self.gfm.parameters())
 
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse)
-        self.gfm._apply(fn, recurse)
+        if not self.finetune_gfm:
+            self.gfm._apply(fn, recurse)
         return self
 
     def freeze(self, frozen: bool = True) -> None:
-        for p in self.parameters():
-            p.requires_grad_(not frozen)
+        """Freezes (or unfreezes, if finetune_gfm) the GFM only."""
+        if self.finetune_gfm:
+            self.gfm.requires_grad_(not frozen)
+        self.train(self.training)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.gfm.train(mode and self.gfm_trainable)
+        return self
 
     def full_mask(self) -> torch.Tensor:
         return torch.ones(1, N_SLOTS, dtype=torch.bool)
 
-    @torch.no_grad()
     def _gfm_features(self, sub_x: dict) -> torch.Tensor:
         n = sub_x["lat"].shape[0]
         k = self.encode_chunk or n
         parts = []
-        for i in range(0, n, k):
-            sl = slice(i, i + k)
-            chunk = {"frames": {s: f[sl] for s, f in sub_x["frames"].items()}}
-            parts.append(self.gfm.features(chunk)[-1])
+        with torch.set_grad_enabled(torch.is_grad_enabled() and self.gfm_trainable):
+            for i in range(0, n, k):
+                sl = slice(i, i + k)
+                chunk = {"frames": {s: f[sl] for s, f in sub_x["frames"].items()}}
+                parts.append(self.gfm.features(chunk)[-1])
         return torch.cat(parts)
 
     def encode(self, x: dict):

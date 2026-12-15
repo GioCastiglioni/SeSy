@@ -1,6 +1,7 @@
 # @package _global_
-# Baseline (PANGAEA multi-temporal protocol): the GFM encodes each season alone (S2 and S1 of the season together),
-# one L-TAE per pyramid level aggregates the seasons, UperNet decodes. finetune=true also trains the GFM.
+# PANGAEA multi-temporal protocol: the GFM encodes each season alone (S2 and S1 of the season together), one L-TAE
+# per GFM level aggregates the seasons (only those of a season mask, for loss=sesy), UperNet decodes. finetune=true
+# also trains the GFM.
 model: ${gfm}
 decoder:
   _target_: sesy.decoders.per_date.PerDateDecoder
