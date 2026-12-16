@@ -25,6 +25,9 @@ val_num_workers: 4
 prefetch_factor: null
 val: true
 test: true                # score best.pth on the test split at the end
+subset:                   # label-scarce runs: files of tools/label_subset.py (null: the whole split)
+  train: null
+  val: null
 
 finetune: false           # pipeline=ltae: also train the GFM
 unfreeze_at: 0            # finetune=true: GFM frozen for the first epochs (an epoch or a fraction of n_epochs)

@@ -9,6 +9,7 @@ Builds the encoder (`cfg.model`), the decoder (`cfg.decoder`), the objective (`c
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import time
@@ -22,12 +23,15 @@ from torch.nn.modules.batchnorm import _BatchNorm
 from torch.utils.data import Dataset, IterableDataset
 
 from sesy.data.collate import collate_sits
+from sesy.data.datasets.series import WithComposites
+from sesy.data.datasets.subset import LabelSubset, load_subset
 from sesy.engine.optim import build_optimizer, build_scheduler
 from sesy.utils.distributed import DistInfo, broadcast_object, cuda_allowed, init_distributed, is_main_process
 from sesy.utils.logger import init_logger
 from sesy.utils.misc import build_loader, count_parameters, seed_everything
 
-CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_DIR = os.path.join(REPO, "configs")
 
 
 class TransformedDataset(Dataset):
@@ -79,16 +83,55 @@ def build_preprocessor(cfg: DictConfig, split: str):
                        seasons_cfg=_plain(cfg.get("seasons")), extra_ops=extra, _recursive_=False)
 
 
-def build_dataset(cfg: DictConfig, split: str):
-    """Instantiate `cfg.dataset` for `split` and attach the split's Preprocessor."""
-    ds = instantiate(cfg.dataset, split=split, _convert_="all")
-    pre = build_preprocessor(cfg, split)
+def _with_transform(ds, pre):
     if hasattr(ds, "set_transform"):
         ds.set_transform(pre)
         return ds
     if isinstance(ds, IterableDataset):
         raise TypeError(f"{type(ds).__name__} is iterable and has no set_transform hook")
     return TransformedDataset(ds, pre)
+
+
+def composites_config(cfg: DictConfig) -> DictConfig:
+    """The config reading the season composites of `cfg.dataset.composites` (cache_root, slot_center, temporal)."""
+    comp = OmegaConf.to_container(cfg.dataset.composites, resolve=True)
+    out = copy.deepcopy(cfg)
+    with open_dict(out):
+        out.dataset.pop("composites")
+        out.dataset._target_ = "sesy.data.datasets.composites.SeasonComposites"
+        out.dataset.cache_root = comp["cache_root"]
+        out.dataset.slot_center = comp.get("slot_center")
+        out.temporal = OmegaConf.load(os.path.join(CONFIG_DIR, "temporal", f"{comp['temporal']}.yaml"))
+    return out
+
+
+def subset_indices(cfg: DictConfig, split: str, raw) -> list[int] | None:
+    path = (cfg.get("subset") or {}).get(split)
+    if not path:
+        return None
+    if not os.path.isabs(path):
+        path = os.path.join(REPO, path)
+    return load_subset(path, raw, int(cfg.dataset.num_classes), cfg.dataset.get("ignore_index"))
+
+
+def build_dataset(cfg: DictConfig, split: str):
+    """Instantiate `cfg.dataset` for `split` and attach the split's Preprocessor. With `dataset.composites`, every
+    train sample also carries its season composites (sample["composites"]) for the contrastive views. With
+    `subset.<split>`, only the samples of that file (tools/label_subset.py) are kept."""
+    comp = cfg.dataset.get("composites")
+    dcfg = cfg.dataset
+    if comp is not None:
+        dcfg = OmegaConf.to_container(cfg.dataset, resolve=True)
+        dcfg.pop("composites")
+    raw = instantiate(dcfg, split=split, _convert_="all")
+    indices = subset_indices(cfg, split, raw)
+    ds = _with_transform(raw, build_preprocessor(cfg, split))
+    if comp is not None and split == "train":
+        ccfg = composites_config(cfg)
+        cds = _with_transform(instantiate(ccfg.dataset, split=split, _convert_="all"),
+                              build_preprocessor(ccfg, split))
+        ds = WithComposites(ds, cds)
+    return ds if indices is None else LabelSubset(ds, indices)
 
 
 def make_loader(cfg: DictConfig, ds, train: bool):
