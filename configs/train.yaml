@@ -29,6 +29,12 @@ subset:                   # label-scarce runs: files of tools/label_subset.py (n
   train: null
   val: null
 
+pretrain: false           # label-free pretraining (loss=ssl_*): no evaluation; ends with pretrained.pth
+bn_batches: 200           # pretrain=true: full-series batches that recompute the BatchNorm statistics at the end
+init_from: null           # pretrained.pth of a pretraining run: decoder weights (the classifier stays random)
+linear_probe: 0           # LP-FT: fraction of the steps in which only the classifier trains (1: linear probing)
+unfreeze_warmup: 0.05     # LP-FT: fraction of the steps over which the decoder lr ramps up after the linear stage
+
 finetune: false           # pipeline=ltae: also train the GFM
 unfreeze_at: 0            # finetune=true: GFM frozen for the first epochs (an epoch or a fraction of n_epochs)
 

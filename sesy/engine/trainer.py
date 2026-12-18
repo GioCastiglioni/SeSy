@@ -220,11 +220,16 @@ class SegTrainer(BaseTrainer):
     Evaluation scores `objective.decoder` every `eval_interval` epochs, keeps the best checkpoint by `best_metric`,
     and `fit` ends with a test of the best checkpoint. With a frozen encoder only the trainable modules are
     checkpointed. Staged fine-tuning (unfreeze_at > 0): the encoder stays frozen for the first `unfreeze_at`
-    epochs (an epoch, or a fraction of n_epochs). Evaluation and test loaders should use misc.ShardedEvalSampler."""
+    epochs (an epoch, or a fraction of n_epochs). LP-FT (linear_probe > 0): for that fraction of the steps only the
+    classifier trains, with the rest of the decoder frozen in eval mode; then the decoder trains too, its lr ramped
+    up linearly over `unfreeze_warmup` of the steps (linear_probe=1: linear probing). The optimizer must hold the
+    classifier in groups of its own (build_optimizer classifier_prefix). Evaluation and test loaders should use
+    misc.ShardedEvalSampler."""
 
     def __init__(self, module, optimizer, lr_scheduler, train_loader, evaluator, val_loader=None, test_loader=None,
                  *, n_epochs: int, exp_dir: str, device, best_metric: str = "mIoU", best_mode: str | None = None,
-                 wandb_metrics: list | None = None, unfreeze_at: float = 0, **kwargs):
+                 wandb_metrics: list | None = None, unfreeze_at: float = 0, linear_probe: float = 0,
+                 unfreeze_warmup: float = 0, **kwargs):
         super().__init__(module, optimizer, lr_scheduler, train_loader, n_epochs=n_epochs, exp_dir=exp_dir,
                          device=device, **kwargs)
         self.decoder = self.net.decoder
@@ -248,10 +253,57 @@ class SegTrainer(BaseTrainer):
             if val_loader is None or not self.eval_interval:
                 raise ValueError("lr_scheduler=plateau needs a validation loader")
             self.lr_scheduler.set_mode(self.best_mode)
+        self._init_lp(float(linear_probe or 0), float(unfreeze_warmup or 0))
         for name, loader in (("val", val_loader), ("test", test_loader)):
             if loader is not None and has_padded_sampler(loader):
                 self.logger.warning(f"the {name} loader uses a padded DistributedSampler: duplicated samples "
                                     f"will be scored; use sesy.utils.misc.ShardedEvalSampler")
+
+    def _init_lp(self, linear_probe: float, warmup: float) -> None:
+        total = self.n_epochs * self.steps_per_epoch
+        self.lp_steps = int(round(linear_probe * total))
+        self.warmup_steps = int(round(warmup * total)) if 0 < self.lp_steps < total else 0
+        self.lp_params, self.lp_groups, self._linear = [], [], None
+        if not (self.lp_steps or self.warmup_steps):
+            return
+        if self.world_size > 1:
+            raise NotImplementedError("linear_probe / unfreeze_warmup are single-process only")
+        if getattr(self.lr_scheduler, "needs_metric", False):
+            raise ValueError("linear_probe / unfreeze_warmup need a per-step lr schedule, not plateau")
+        names = [g.get("name", "") for g in self.optimizer.param_groups]
+        if not any(n.startswith("classifier") for n in names):
+            raise ValueError("linear_probe needs the classifier in optimizer groups of its own (classifier_prefix)")
+        if any(n.startswith("encoder") for n in names):
+            raise ValueError("linear_probe with a trained GFM is not supported")
+        classifier = {id(p) for p in self.decoder.head.conv_seg.parameters()}
+        self.lp_params = [p for n, p in self.decoder.named_parameters()
+                          if p.requires_grad and id(p) not in classifier and not n.startswith("encoder.")]
+        self.lp_groups = [g for g, n in zip(self.optimizer.param_groups, names) if n.startswith("head")]
+
+    def _lp_stage(self) -> None:
+        """Freeze / unfreeze the decoder around the linear stage and scale its lr for the coming step."""
+        if not (self.lp_params or self.lp_groups):
+            return
+        step = self.global_step
+        linear = step < self.lp_steps
+        if linear != self._linear:
+            for p in self.lp_params:
+                p.requires_grad_(not linear)
+            if self._linear is not None or linear:
+                self.logger.info(f"step {step}: " + (f"linear stage, only the classifier trains until step "
+                                                     f"{self.lp_steps}" if linear else "decoder unfrozen"))
+            self._linear = linear
+            if not linear:
+                self.module.train()
+        if linear:
+            self.decoder.eval()
+            factor = 0.0
+        elif self.warmup_steps:
+            factor = min(1.0, (step - self.lp_steps + 1) / self.warmup_steps)
+        else:
+            factor = 1.0
+        for g in self.lp_groups:  # the scheduler resets group["lr"] after every step
+            g["lr"] = g["lr"] * factor
 
     def model_state(self) -> dict:
         return self.net.state_dict() if self.save_full else ckpt.trainable_state_dict(self.net, "decoder.encoder.")
@@ -260,6 +312,7 @@ class SegTrainer(BaseTrainer):
         ckpt.load_partial_state_dict(self.net, state["model"])
 
     def training_step(self, batch, epoch: int) -> dict:
+        self._lp_stage()
         batch = to_device(batch, self.device)
         x = to_model_input(batch, self.device)
         with autocast(self.device, self.dtype):

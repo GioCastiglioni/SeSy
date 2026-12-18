@@ -1,0 +1,7 @@
+# PL-BCL for a series that carries its season composites (dataset=gb2_pastis_series): CE and anchors on the series,
+# context from two augmented views of the season composites. Everything else as loss=plbcl.
+defaults:
+  - plbcl
+  - _self_
+
+_target_: sesy.losses.objectives.SeriesPLBCLObjective

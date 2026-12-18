@@ -17,7 +17,7 @@ def to_model_input(batch: dict, device: torch.device | str | None = None) -> dic
     so a model that needs seasons fails loudly. Frames are returned as float32 on `device`: int16 /
     float16 batches are moved at their native width and converted there, and when `metadata[sensor]` has
     `norm_mean` / `norm_std` ([B, C], NormalizeMeanStd(on_device=True)) they are normalised and the
-    padded frames zeroed.
+    padded frames zeroed. A batch with "composites" (dataset.composites) gets x["composites"], built alike.
     """
     image, meta = batch["image"], batch["metadata"]
     device = device if device is not None else next(iter(image.values())).device
@@ -49,6 +49,8 @@ def to_model_input(batch: dict, device: torch.device | str | None = None) -> dic
     B = next(iter(x["frames"].values())).shape[0]
     x["lat"] = _to(torch.as_tensor(meta.get("lat_deg", torch.zeros(B))).float().reshape(B), device)
     x["lon"] = _to(torch.as_tensor(meta.get("lon_deg", torch.zeros(B))).float().reshape(B), device)
+    if "composites" in batch:
+        x["composites"] = to_model_input(batch["composites"], device)
     return x
 
 

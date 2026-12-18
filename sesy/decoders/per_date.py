@@ -202,6 +202,11 @@ class PerDateDecoder(EncoderDecoder):
         grids, valid, time, _ = self.per_date_features(x)
         return self.aggregator(grids, valid, time)
 
+    def decode_grids(self, grids: list, valid: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
+        """UperNet features [B, channels, h, w] from per-date maps (per_date_features, or a subset of its dates):
+        decode_features(x) without running the GFM again."""
+        return self.head.features(self.neck(self.aggregator(grids, valid, time)))
+
     def decode_features(self, x: dict, masks=None, bn_groups=None) -> torch.Tensor:
         """UperNet features before the classifier: [B, channels, h, w], or [K * B, ...] mask-major for season masks
         [K, 4] (S, A, W, P). A mask keeps the dates of its seasons; the others are zeroed and padded, like missing
@@ -212,7 +217,12 @@ class PerDateDecoder(EncoderDecoder):
             if bn_groups:
                 raise ValueError("bn_groups needs masks")
             return self.head.features(self.neck(self.temporal_features(x)))
-        grids, valid, time, season = self.per_date_features(x)
+        return self.decode_masked(*self.per_date_features(x), masks, bn_groups)
+
+    def decode_masked(self, grids: list, valid: torch.Tensor, time: torch.Tensor, season: torch.Tensor, masks,
+                      bn_groups=None) -> torch.Tensor:
+        """decode_features(x, masks, bn_groups) from the outputs of per_date_features(x), without running the GFM
+        again: [K * B, channels, h, w], mask-major."""
         masks = torch.as_tensor(masks).to(valid.device, torch.bool)
         if masks.dim() != 2 or masks.shape[1] != N_SLOTS:
             raise ValueError(f"masks must be [K, {N_SLOTS}], got {tuple(masks.shape)}")

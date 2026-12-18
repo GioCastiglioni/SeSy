@@ -7,6 +7,11 @@ plbcl:  lamb * CE(x0) + mu * BCL, PL-BCL: two augmented views x1, x2; anchors fr
 sesy:   lamb * CE(x0) + mu * mean_m BCL_m over the masks m = S, A, W, P, full: anchors from x0 (the segmented
         view, all seasons), split evenly across the masks; the context of mask m from one augmented view x1 seen
         through mask m (only samples with data in a season of m), plus the prototypes.
+plbcl_series: x0 a full series carrying its season composites (dataset.composites); lamb * CE(x0) + mu * BCL with
+        anchors from x0 and the context half from each of two augmented views of the composites.
+sesy_series: same input; lamb * CE(x0) + mu * mean_m BCL_m over m = S, A, W, P, full: anchors from x0 split across
+        the masks; the context of a season from x0 aggregated over that season's dates (reusing its GFM maps), the
+        context of the full mask from the augmented composites.
 Prototypes are h(w_c), w_c the classifier weights of class c (the ignored class has none); pixel embeddings are
 g(F) with F the UperNet features bilinearly upsampled to the target size, as in PL-BCL.
 """
@@ -153,4 +158,76 @@ class SeSyObjective(_BCLObjective):
             if al.numel() and context_labels.numel():
                 terms.append(self.bcl(a, al, context, context_labels))
         bcl = torch.stack(terms).mean() if terms else z1.sum() * 0.0
+        return {"loss": self.lamb * ce + self.mu * bcl, "ce": ce.detach(), "bcl": bcl.detach()}
+
+
+class SeriesPLBCLObjective(_BCLObjective):
+    """CE on the series x0 and n_anchors anchors from it; context: n_context // 2 pixels of each of two augmented
+    views (`second_view` gives the input of the second one). The views do not update the decoder's BatchNorm running
+    statistics (evaluation sees series only)."""
+
+    def second_view(self, x: dict) -> dict:
+        return x["composites"]
+
+    def forward(self, x: dict, target: torch.Tensor) -> dict:
+        if "composites" not in x:
+            raise KeyError(f"{type(self).__name__} needs the season composites of each sample (dataset.composites)")
+        size = target.shape[-2:]
+        f0 = self.decoder.decode_features(x)
+        logits = F.interpolate(self.decoder.head.classify(f0), size=size, mode="bilinear", align_corners=False)
+        ce = self.ce(logits, target)
+        anchors, anchor_labels = self.sample(self.embed(f0, size), target, self.n_anchors)
+        x1, t1 = self.views(x["composites"], target)
+        x2, t2 = self.views(self.second_view(x), target)
+        with frozen_bn_stats(self.decoder):
+            z1 = self.embed(self.decoder.decode_features(x1), size)
+            z2 = self.embed(self.decoder.decode_features(x2), size)
+        half = self.n_context // 2
+        c1, l1 = self.sample(z1, t1, half)
+        c2, l2 = self.sample(z2, t2, self.n_context - half)
+        bcl = self.bcl(anchors, anchor_labels, torch.cat([c1, c2]), torch.cat([l1, l2]))
+        return {"loss": self.lamb * ce + self.mu * bcl, "ce": ce.detach(), "bcl": bcl.detach()}
+
+
+class SeriesSeSyObjective(_BCLObjective):
+    """SeSy on a series x0 that carries its season composites. CE on x0; n_anchors anchors from x0, split evenly across
+    the masks S, A, W, P and full. Context of a season: n_context pixels of x0 aggregated over that season's dates only
+    (the GFM maps of x0 are reused, no augmentation; samples without that season are left out). Context of the full
+    mask: n_context pixels of an augmented view of the composites, all seasons aggregated. Plus the prototypes. The
+    context passes do not update the BatchNorm running statistics; the four seasons share their batch statistics."""
+
+    def __init__(self, *args, augment_composites: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.augment_composites = bool(augment_composites)
+
+    def forward(self, x: dict, target: torch.Tensor) -> dict:
+        if "composites" not in x:
+            raise KeyError(f"{type(self).__name__} needs the season composites of each sample (dataset.composites)")
+        size = target.shape[-2:]
+        B = target.shape[0]
+        grids, valid, time, season = self.decoder.per_date_features(x)
+        f0 = self.decoder.decode_grids(grids, valid, time)
+        logits = F.interpolate(self.decoder.head.classify(f0), size=size, mode="bilinear", align_corners=False)
+        ce = self.ce(logits, target)
+        anchors, anchor_labels = self.sample(self.embed(f0, size), target, self.n_anchors)
+        xc, tc = self.views(x["composites"], target) if self.augment_composites else (x["composites"], target)
+        with frozen_bn_stats(self.decoder):
+            zs = self.embed(self.decoder.decode_masked(grids, valid, time, season, season_masks(), [N_SLOTS]), size)
+            zc = self.embed(self.decoder.decode_features(xc), size)
+        present = ((season[:, :, None] == torch.arange(N_SLOTS, device=season.device)) & valid[:, :, None]).any(1)
+        K = N_SLOTS + 1
+        n = anchors.shape[0]
+        terms, start = [], 0
+        for k in range(K):
+            m = n // K + int(k < n % K)
+            a, al = anchors[start:start + m], anchor_labels[start:start + m]
+            start += m
+            if k < N_SLOTS:
+                tk = torch.where(present[:, k, None, None], target, torch.full_like(target, self.ignore_index))
+                context, context_labels = self.sample(zs[k * B:(k + 1) * B], tk, self.n_context)
+            else:
+                context, context_labels = self.sample(zc, tc, self.n_context)
+            if al.numel() and context_labels.numel():
+                terms.append(self.bcl(a, al, context, context_labels))
+        bcl = torch.stack(terms).mean() if terms else zs.sum() * 0.0
         return {"loss": self.lamb * ce + self.mu * bcl, "ce": ce.detach(), "bcl": bcl.detach()}

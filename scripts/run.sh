@@ -10,23 +10,40 @@
 #SBATCH --time=1-00:00:00
 #SBATCH --gres=gpu:1
 
-# Season-composite runs sharing one GPU. RUNS: space-separated <gfm>:<pipeline>:<loss>[:<opt>...][@<GB>],
-# with gfm croma | terramind | dofa | seamo, pipeline ltae | vit, loss ce | plbcl | sesy. Options: ft also trains the GFM;
-# vit_t (default) | vit_n picks the fusion preset of pipeline=vit. @<GB>: the GPU memory of
-# one run of that entry; with GPU_MEM set, a run starts only when the estimates of the running runs plus its own fit
-# in GPU_MEM GB (the first pending run that fits, in RUNS order). Protocols:
+# Runs sharing one GPU. RUNS: space-separated <gfm>:<pipeline>:<loss>[:<opt>...][@<GB>], with gfm croma | terramind |
+# dofa | seamo, pipeline ltae | vit, loss ce | plbcl | sesy | plbcl_series | sesy_series | ssl_cmc | ssl_sesy |
+# ssl_vader.
+# Options: ft also trains the GFM; vit_t (default) | vit_n picks the fusion preset of pipeline=vit;
+# init=<cmc|sesy|vader> starts the L-TAE and UPerNet from that pretraining (LP-FT: LP_FRAC of the steps train only the
+# classifier, then the decoder lr ramps up over WARMUP of the steps); lp trains only the classifier (linear probing).
+# @<GB>: the GPU memory of one run of that entry; with GPU_MEM set, a run starts only when the estimates of the
+# running runs plus its own fit in GPU_MEM GB (the first pending run that fits, in RUNS order). Protocols:
 #   frozen GFM (PANGAEA): multistep lr schedule (x0.1 at 60% and 90%), one run per lr of PROBE_LRS;
-#   ft (OlmoEarth): GFM frozen for the first UNFREEZE_AT of the epochs, plateau schedule, one run per lr of FT_LRS.
-# The lr is picked afterwards by validation mIoU. Run directories (logs in RUN_ROOT/logs):
-#   RUN_ROOT/<dataset>_<gfm>_ltae-<loss>[-ft]_seed<seed>/lr<lr>, RUN_ROOT/<dataset>_<gfm>_<preset>-<loss>[-ft]_seed<seed>/lr<lr>
-# Environment (defaults): RUNS (required), DATASET (pastis | mtlcc; pastis), PROBE_LRS ("1e-4 1e-3"), FT_LRS ("1e-4 5e-4 1e-3"), SEED (0), BATCH (8),
-# EPOCHS (80), UNFREEZE_AT (0.2), PARALLEL (runs at once; all of them), GPU_MEM (GB; unset: no memory limit),
+#   ft (OlmoEarth): GFM frozen for the first UNFREEZE_AT of the epochs, plateau schedule, one run per lr of FT_LRS;
+#   ssl_* (label-free pretraining on every training patch): one run, cosine schedule, PRETRAIN_LR,
+#     PRETRAIN_EPOCHS x PRETRAIN_STEPS steps, no evaluation; ends with pretrained.pth.
+# LABELS ("1 10"): label-scarce runs, one per label fraction (%) and draw of DRAWS (subsets/<data>_train_<pct>pct_s<draw>.json),
+# EPOCHS x STEPS steps whatever the fraction. The lr is picked afterwards by validation mIoU. Run directories
+# (logs in RUN_ROOT/logs):
+#   RUN_ROOT/<dataset>_<gfm>_ltae-<loss>[-ft][-init<x>][-lp]_seed<seed>/lr<lr>, ..._<preset>-<loss>... (pipeline=vit);
+#   LABELS: RUN_ROOT/<dataset>_<gfm>_<method>_l<pct>_d<draw>_seed<seed>/lr<lr>, method scratch | cmc | sesy | vader (loss=ce,
+#     init) | random-lp | cmc-lp | sesy-lp | vader-lp (lp) | <pipeline>-<loss> (other losses);
+#   ssl_*: RUN_ROOT/pretrain/<dataset>_<gfm>_<cmc|sesy|vader>_seed<seed>.
+# Environment (defaults): RUNS (required), DATASET (pastis | mtlcc | pastis_series | mtlcc_series; pastis),
+# PROBE_LRS ("1e-4 1e-3"), FT_LRS ("1e-4 5e-4 1e-3"), SEED (0), BATCH (8), EPOCHS (80; 40 with LABELS),
+# STEPS (steps per epoch; a pass over the data, 125 with LABELS), EVAL_EVERY (epochs between validations; 1, 4 with
+# LABELS), LABELS (unset: the whole training split),
+# DRAWS ("0 1 2"), LP_FRAC (0.1), WARMUP (0.05), PRETRAIN_LR (5e-4), PRETRAIN_EPOCHS (40), PRETRAIN_STEPS (250),
+# UNFREEZE_AT (0.2), PARALLEL (runs at once; all of them), WORKERS (loader workers per run; the CPUs split among
+# the runs), GPU_MEM (GB; unset: no memory limit),
 # RUN_ROOT ($SESY_OUTPUT), USE_WANDB (false),
 # WANDB_PROJECT (SeSy), OVERRIDES (extra Hydra overrides for every run), JOB_HOURS (23.5; only
 # when the SLURM time left is unavailable), RESUME (1: continue the
 # runs a previous job stopped; completed runs are skipped either way), DRY_RUN (1: print the commands).
 #   RUNS="terramind:ltae:ce terramind:ltae:plbcl terramind:ltae:sesy terramind:ltae:sesy:ft" \
 #       sbatch --account=<account> --comment="..." scripts/run.sh
+#   DATASET=pastis_series RUNS="terramind:ltae:ssl_cmc terramind:ltae:ssl_sesy" sbatch ... scripts/run.sh
+#   DATASET=pastis_series LABELS="1 10" RUNS="terramind:ltae:ce terramind:ltae:ce:init=cmc" sbatch ... scripts/run.sh
 
 pwd; hostname; date
 source scripts/env.sh
@@ -39,8 +56,17 @@ read -ra PROBE_LR_LIST <<< "${PROBE_LRS:-1e-4 1e-3}"
 read -ra FT_LR_LIST <<< "${FT_LRS:-1e-4 5e-4 1e-3}"
 SEED=${SEED:-0}
 DATASET=${DATASET:-pastis}
-case $DATASET in pastis) DATA_CFG=gb2_pastis_cached ;; mtlcc) DATA_CFG=mtlcc_cached ;;
+case $DATASET in pastis) DATA_CFG=gb2_pastis_cached SUBSET=gb2pastis ;; mtlcc) DATA_CFG=mtlcc_cached SUBSET=mtlcc ;;
+    pastis_series) DATA_CFG="gb2_pastis_series temporal=series" SUBSET=gb2pastis ;;
+    mtlcc_series) DATA_CFG="mtlcc_series temporal=series" SUBSET=mtlcc ;;
     *) echo "unknown DATASET $DATASET"; exit 1 ;; esac
+read -ra LABEL_LIST <<< "${LABELS:-}"
+read -ra DRAW_LIST <<< "${DRAWS:-0 1 2}"
+if [ ${#LABEL_LIST[@]} -gt 0 ]; then EPOCHS=${EPOCHS:-40} STEPS=${STEPS:-125} EVAL_EVERY=${EVAL_EVERY:-4}
+else EPOCHS=${EPOCHS:-80}; fi
+budget_args=(task.trainer.n_epochs=$EPOCHS)
+[ -n "${STEPS:-}" ] && budget_args+=(task.trainer.steps_per_epoch=$STEPS)
+[ -n "${EVAL_EVERY:-}" ] && budget_args+=(task.trainer.eval_interval=$EVAL_EVERY)
 RUN_ROOT=${RUN_ROOT:-$SESY_OUTPUT}
 read -ra EXTRA <<< "${OVERRIDES:-}"
 JOB_START=$(date +%s)
@@ -64,22 +90,47 @@ EOF
 }
 
 NAMES=() ARGS=() MEMS=()
+add_run() {  # name, directory, memory, Hydra overrides
+    local name=$1 dir=$2 mem=$3
+    shift 3
+    NAMES+=("$name") ARGS+=("$* exp_dir=$dir") MEMS+=("$mem")
+}
 for spec in "${SPECS[@]}"; do
     mem=0
     if [[ $spec == *@* ]]; then mem=${spec##*@}; spec=${spec%@*}; fi
     [[ $mem =~ ^[0-9]+$ ]] || { echo "the memory of $spec must be whole GB"; exit 1; }
     IFS=: read -ra f <<< "$spec"
-    gfm=${f[0]} pipeline=${f[1]} loss=${f[2]} ft="" preset=vit_t
+    gfm=${f[0]} pipeline=${f[1]} loss=${f[2]} ft="" preset=vit_t init="" lp=""
     case $gfm in croma|terramind|dofa|seamo) ;; *) echo "unknown gfm in $spec"; exit 1 ;; esac
-    case $pipeline:$loss in ltae:ce|ltae:plbcl|ltae:sesy|vit:ce|vit:plbcl|vit:sesy) ;;
+    case $pipeline:$loss in
+        ltae:ce|ltae:plbcl|ltae:sesy|ltae:plbcl_series|ltae:sesy_series|ltae:ssl_cmc|ltae:ssl_sesy|ltae:ssl_vader) ;;
+        vit:ce|vit:plbcl|vit:sesy) ;;
         *) echo "unknown pipeline:loss in $spec"; exit 1 ;; esac
     for o in "${f[@]:3}"; do
         case $o in
             ft) ft=1 ;;
             vit_t|vit_n) [ "$pipeline" = vit ] || { echo "$o needs pipeline=vit: $spec"; exit 1; }; preset=$o ;;
+            init=cmc|init=sesy|init=vader) init=${o#init=} ;;
+            lp) lp=1 ;;
             *) echo "unknown option $o in $spec"; exit 1 ;;
         esac
     done
+    data=("dataset=$DATA_CFG")
+    if [[ $DATASET == *_series ]]; then
+        case $loss in ce|plbcl|ssl_cmc|ssl_vader) data+=("~dataset.composites") ;; esac
+    fi
+    if [[ $loss == ssl_* ]]; then
+        [ -z "$ft$init$lp" ] && [ "$pipeline" = ltae ] || { echo "$spec: pretraining takes no options"; exit 1; }
+        group=${DATASET}_${gfm}_${loss#ssl_}_seed${SEED}
+        dir=$RUN_ROOT/pretrain/$group
+        if [ -f "$dir/pretrained.pth" ]; then echo "done: $dir"; continue; fi
+        add_run "pretrain_$group" "$dir" "$mem" "${data[*]}" gfm=$gfm pipeline=$pipeline loss=$loss pretrain=true \
+            val=false test=false finetune=false lr_scheduler=cosine optimizer.lr=${PRETRAIN_LR:-5e-4} \
+            task.trainer.n_epochs=${PRETRAIN_EPOCHS:-40} task.trainer.steps_per_epoch=${PRETRAIN_STEPS:-250}
+        continue
+    fi
+    [ -n "$ft" ] && { [ -n "$init$lp" ] || [ "$pipeline" != ltae ]; } && { echo "$spec: ft with init/lp/vit"; exit 1; }
+    [ -n "$init$lp" ] && [ "$pipeline" != ltae ] && { echo "$spec: init and lp need pipeline=ltae"; exit 1; }
     tag=$pipeline-$loss
     stage=()
     [ "$pipeline" = vit ] && { tag=$preset-$loss; stage+=(model.fusion.preset=$preset); }
@@ -91,21 +142,53 @@ for spec in "${SPECS[@]}"; do
         stage+=(finetune=false lr_scheduler=multistep)
         lrs=("${PROBE_LR_LIST[@]}")
     fi
-    group=${DATASET}_${gfm}_${tag}_seed${SEED}
+    if [ -n "$init" ]; then
+        tag=$tag-init$init
+        pre=$RUN_ROOT/pretrain/${DATASET}_${gfm}_${init}_seed${SEED}/pretrained.pth
+        [ -f "$pre" ] || [ -n "${DRY_RUN:-}" ] || { echo "$spec: $pre is missing (run the pretraining first)"; exit 1; }
+        stage+=(init_from=$pre)
+    fi
+    if [ -n "$lp" ]; then
+        tag=$tag-lp
+        stage+=(linear_probe=1)
+    elif [ -n "$init" ]; then
+        stage+=(linear_probe=${LP_FRAC:-0.1} unfreeze_warmup=${WARMUP:-0.05})
+    fi
+    method=$tag
+    if [ "$pipeline:$loss" = ltae:ce ]; then
+        method=${init:-scratch}
+        [ -n "$lp" ] && method=${init:-random}-lp
+    fi
     for lr in "${lrs[@]}"; do
-        dir=$RUN_ROOT/$group/lr$lr
-        if [ -f "$dir/test_metrics.json" ]; then echo "done: $dir"; continue; fi
-        NAMES+=("${group}_lr$lr")
-        ARGS+=("dataset=$DATA_CFG gfm=$gfm pipeline=$pipeline loss=$loss ${stage[*]} optimizer.lr=$lr exp_dir=$dir")
-        MEMS+=("$mem")
+        if [ ${#LABEL_LIST[@]} -eq 0 ]; then
+            group=${DATASET}_${gfm}_${tag}_seed${SEED}
+            dir=$RUN_ROOT/$group/lr$lr
+            if [ -f "$dir/test_metrics.json" ]; then echo "done: $dir"; continue; fi
+            add_run "${group}_lr$lr" "$dir" "$mem" "${data[*]}" gfm=$gfm pipeline=$pipeline loss=$loss \
+                "${stage[*]}" optimizer.lr=$lr "${budget_args[*]}"
+            continue
+        fi
+        for pct in "${LABEL_LIST[@]}"; do
+            for draw in "${DRAW_LIST[@]}"; do
+                sub=subsets/${SUBSET}_train_${pct}pct_s${draw}.json
+                [ -f "$sub" ] || { echo "missing label subset $sub (tools/label_subset.py)"; exit 1; }
+                group=${DATASET}_${gfm}_${method}_l${pct}_d${draw}_seed${SEED}
+                dir=$RUN_ROOT/$group/lr$lr
+                if [ -f "$dir/test_metrics.json" ]; then echo "done: $dir"; continue; fi
+                add_run "${group}_lr$lr" "$dir" "$mem" "${data[*]}" gfm=$gfm pipeline=$pipeline loss=$loss \
+                    "${stage[*]}" optimizer.lr=$lr "${budget_args[*]}" subset.train=$sub
+            done
+        done
     done
 done
 
 N=${#NAMES[@]}
 [ "$N" -gt 0 ] || { echo "nothing to run"; exit 0; }
 PARALLEL=${PARALLEL:-$N}
-WORKERS=$(( ${SLURM_CPUS_PER_TASK:-16} / (PARALLEL < N ? PARALLEL : N) - 1 ))
-[ "$WORKERS" -lt 2 ] && WORKERS=2
+if [ -z "${WORKERS:-}" ]; then
+    WORKERS=$(( ${SLURM_CPUS_PER_TASK:-16} / (PARALLEL < N ? PARALLEL : N) - 1 ))
+    [ "$WORKERS" -lt 2 ] && WORKERS=2
+fi
 mkdir -p "$RUN_ROOT/logs"
 declare -A RUN_MEM  # pid -> GB
 used_mem() {
@@ -140,8 +223,7 @@ while [ ${#pending[@]} -gt 0 ]; do
     read -ra run_args <<< "${ARGS[$i]}"
     resume=()
     [ -n "${RESUME:-}" ] && resume=(resume=true)
-    cmd=(python -m sesy.run "${run_args[@]}" seed=$SEED batch_size=${BATCH:-8} task.trainer.n_epochs=${EPOCHS:-80}
-         num_workers=$WORKERS val_num_workers=$WORKERS use_wandb=${USE_WANDB:-false}
+    cmd=(python -m sesy.run "${run_args[@]}" seed=$SEED batch_size=${BATCH:-8} num_workers=$WORKERS val_num_workers=$WORKERS use_wandb=${USE_WANDB:-false}
          wandb_project=${WANDB_PROJECT:-SeSy} task.trainer.wandb_name=$name
          task.trainer.time_budget_hours=$(budget) "${resume[@]}" "${EXTRA[@]}")
     if [ -n "${DRY_RUN:-}" ]; then echo "${cmd[*]}"; continue; fi

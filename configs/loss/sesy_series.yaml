@@ -1,0 +1,9 @@
+# SeSy for a series that carries its season composites (dataset=gb2_pastis_series): CE and anchors on the series;
+# context of each season from the series aggregated over that season's dates (its GFM maps reused), context of the
+# full mask from the augmented composites. Everything else as loss=plbcl.
+defaults:
+  - plbcl
+  - _self_
+
+_target_: sesy.losses.objectives.SeriesSeSyObjective
+augment_composites: true

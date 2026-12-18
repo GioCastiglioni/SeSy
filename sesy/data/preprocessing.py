@@ -840,7 +840,8 @@ class TemporalSubsample(Op):
 
 class PairNearestDates(Op):
     """Give every frame of `anchor` the nearest-in-time frame of each other dated sensor, so all
-    sensors share the anchor's T and dates can be encoded jointly (a frame may be used twice)."""
+    sensors share the anchor's T and dates can be encoded jointly (a frame may be used twice). A paired frame
+    takes the season slot of its anchor frame, when the anchor has slots."""
 
     def __init__(self, anchor: str = "optical"):
         self.anchor = anchor
@@ -856,6 +857,8 @@ class PairNearestDates(Op):
                 continue
             gap = (days[:, None] - m["epoch_days"].long()[None, :]).abs()
             select_frames(sample, s, gap.argmin(1))
+            if "slot" in meta[self.anchor]:
+                m["slot"] = meta[self.anchor]["slot"].clone()
         return sample
 
 

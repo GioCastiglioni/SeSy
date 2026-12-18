@@ -139,7 +139,13 @@ def collate_sits(batch: list[dict], sensors: list[str] | None = None) -> dict:
             raise KeyError("some samples have a target and others do not")
         out["target"] = torch.stack([torch.as_tensor(b["target"]) for b in batch])
 
+    has_comp = ["composites" in b for b in batch]
+    if any(has_comp):
+        if not all(has_comp):
+            raise KeyError("some samples carry composites and others do not")
+        out["composites"] = collate_sits([b["composites"] for b in batch], sensors)
+
     for k in batch[0]:
-        if k not in ("image", "metadata", "target"):
+        if k not in ("image", "metadata", "target", "composites"):
             out[k] = _stack_any([b.get(k) for b in batch])
     return out

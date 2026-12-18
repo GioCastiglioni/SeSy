@@ -89,11 +89,13 @@ class ShardedEvalSampler(Sampler):
 
 def build_loader(dataset, batch_size: int, train: bool, num_workers: int = 4, collate_fn=None,
                  seed: int = 0, drop_last: bool | None = None, pin_memory: bool = True,
-                 persistent_workers: bool | None = None, prefetch_factor: int | None = None) -> DataLoader:
+                 persistent_workers: bool | None = None, prefetch_factor: int | None = None,
+                 num_samples: int | None = None) -> DataLoader:
     """DataLoader with the sampler each case needs.
 
     - IterableDataset: no sampler (the dataset shards itself per rank and worker).
-    - train: DistributedSampler(shuffle, drop_last) under DDP, else RandomSampler; drop_last=True.
+    - train: DistributedSampler(shuffle, drop_last) under DDP, else RandomSampler; drop_last=True. num_samples
+      (single process): samples per pass, as concatenated permutations, so a small set is not restarted every batch.
     - eval: ShardedEvalSampler (full set, no duplicates).
     """
     rank, world = get_rank(), get_world_size()
@@ -108,7 +110,7 @@ def build_loader(dataset, batch_size: int, train: bool, num_workers: int = 4, co
             sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, shuffle=True, seed=seed,
                                          drop_last=True)
         else:
-            sampler = RandomSampler(dataset, generator=g)
+            sampler = RandomSampler(dataset, generator=g, num_samples=num_samples)
     else:
         drop_last = False if drop_last is None else drop_last
         sampler = ShardedEvalSampler(dataset, rank, world)

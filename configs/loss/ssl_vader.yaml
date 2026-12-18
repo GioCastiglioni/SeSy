@@ -1,0 +1,18 @@
+# Label-free pretraining (pretrain=true): VADeR (Pinheiro et al., 2020) on the decoder, no seasons. Two augmented
+# views of the full series (crop, flips, noise, a random half of its dates each); queries through the decoder, keys of
+# the same scene pixels through a momentum copy, negatives from a queue of earlier keys (sesy.losses.ssl).
+_target_: sesy.losses.ssl.VADeRObjective
+n_anchors: 1024
+tau: 0.07
+hidden_dim: 512
+out_dim: 128
+keep_dates: 0.5
+queue_size: 65536
+momentum: 0.999
+views:
+  _target_: sesy.data.views.SegViews
+  scale: [0.2, 1.0]
+  ratio: [0.75, 1.3333333333333333]
+  hflip: 0.5
+  vflip: 0.5
+  noise_ratio: 0.02

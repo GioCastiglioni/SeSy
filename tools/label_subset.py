@@ -31,6 +31,11 @@ def dataset_cfg(name: str):
         return OmegaConf.to_container(compose("train", [f"dataset={name}"]).dataset, resolve=True)
 
 
+def data_root() -> str:
+    with initialize_config_dir(CONFIGS, version_base=None):
+        return compose("train").paths.data_root
+
+
 def cache_root(name: str, ds: dict) -> str:
     root = ds.get("cache_root") or (ds.get("composites") or {}).get("cache_root")
     if root is None and os.path.exists(os.path.join(CONFIGS, "dataset", f"{name}_cached.yaml")):
@@ -62,7 +67,7 @@ def main():
     out = args.out or os.path.join(REPO, "subsets", f"{name}_{args.split}_{args.fraction * 100:g}pct_s{args.seed}.json")
     spec = subset_spec(counts, idx, stats, dataset=name, split=args.split, fraction=args.fraction, seed=args.seed,
                        draws=args.draws, min_samples=args.min_samples, num_classes=num_classes,
-                       ignore_index=ignore, targets=path)
+                       ignore_index=ignore, targets=os.path.relpath(path, data_root()))
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w") as f:
         json.dump(spec, f)

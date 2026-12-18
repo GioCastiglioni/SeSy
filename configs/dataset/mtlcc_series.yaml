@@ -1,0 +1,10 @@
+# MTLCC as full series (use with temporal=series). Train samples also carry their season composites (the mtlcc_cached
+# cache, which stores the composite dates) for the views of loss=ssl_sesy; validation and test use the series only.
+defaults:
+  - mtlcc
+  - _self_
+
+composites:
+  cache_root: ${paths.data_root}/mtlcc_composites
+  slot_center: null
+  temporal: season_composite

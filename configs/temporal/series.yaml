@@ -1,0 +1,9 @@
+# Every date of the series: seasons from the dates (slot per frame), then every S2 date paired with the nearest S1
+# frame (sensor_mode=paired needs one T for both sensors).
+ops:
+  - _target_: sesy.data.preprocessing.AssignSeasons
+    mode: nearest
+    sar_mode: nearest
+    max_center_distance_days: null
+  - _target_: sesy.data.preprocessing.PairNearestDates
+    anchor: optical

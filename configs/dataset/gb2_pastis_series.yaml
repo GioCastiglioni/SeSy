@@ -1,0 +1,11 @@
+# GEO-Bench-2 PASTIS as full series (use with temporal=series). Train samples also carry their season composites
+# (the gb2_pastis_cached cache, read through temporal=season_composite) for the contrastive views of
+# loss=plbcl_series / sesy_series; validation and test use the series only.
+defaults:
+  - gb2_pastis
+  - _self_
+
+composites:
+  cache_root: ${paths.data_root}/geobench2/pastis_composites
+  slot_center: ["2019-07-16", "2018-10-16", "2019-01-15", "2019-04-15"]
+  temporal: season_composite

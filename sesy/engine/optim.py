@@ -28,16 +28,17 @@ def _no_decay(module: nn.Module, pname: str, full_name: str, p: torch.Tensor, ke
 
 def param_groups(model: nn.Module, lr: float | None, weight_decay: float,
                  encoder_lr_scale: float = 1.0, encoder_prefix: str = "encoder.",
-                 no_decay_keywords=NO_DECAY_KEYWORDS) -> list[dict]:
-    """Up to four groups: (encoder | rest) x (decay | no decay), trainable parameters only.
+                 no_decay_keywords=NO_DECAY_KEYWORDS, classifier_prefix: str | None = None) -> list[dict]:
+    """Up to four groups: (encoder | rest) x (decay | no decay), trainable parameters only. With
+    `classifier_prefix`, its parameters form groups of their own ("classifier*"), for staged training (LP-FT).
 
     No weight decay for biases, 1-D parameters, normalisation layers, nn.Embedding and any
     parameter whose dotted name has a component starting with one of `no_decay_keywords`
     (position / season / sensor embeddings, CLS and mask tokens, attention-pool queries).
     Encoder parameters (names starting with `encoder_prefix`) get lr * encoder_lr_scale.
     """
-    buckets: dict[tuple[bool, bool], list] = {}
-    names: dict[tuple[bool, bool], list] = {}
+    buckets: dict[tuple[str, bool], list] = {}
+    names: dict[tuple[str, bool], list] = {}
     seen = set()
     for mname, module in model.named_modules():
         for pname, p in module.named_parameters(recurse=False):
@@ -45,29 +46,31 @@ def param_groups(model: nn.Module, lr: float | None, weight_decay: float,
                 continue
             seen.add(id(p))
             full = f"{mname}.{pname}" if mname else pname
-            key = (full.startswith(encoder_prefix), _no_decay(module, pname, full, p, no_decay_keywords))
+            kind = ("encoder" if full.startswith(encoder_prefix)
+                    else "classifier" if classifier_prefix and full.startswith(classifier_prefix) else "head")
+            key = (kind, _no_decay(module, pname, full, p, no_decay_keywords))
             buckets.setdefault(key, []).append(p)
             names.setdefault(key, []).append(full)
     groups = []
-    for (is_enc, no_wd), params in sorted(buckets.items()):
+    for (kind, no_wd), params in sorted(buckets.items()):
         g = {"params": params, "weight_decay": 0.0 if no_wd else weight_decay,
-             "name": f"{'encoder' if is_enc else 'head'}{'_no_wd' if no_wd else ''}",
-             "param_names": names[(is_enc, no_wd)]}
+             "name": f"{kind}{'_no_wd' if no_wd else ''}", "param_names": names[(kind, no_wd)]}
         if lr is not None:
-            g["lr"] = lr * (encoder_lr_scale if is_enc else 1.0)
+            g["lr"] = lr * (encoder_lr_scale if kind == "encoder" else 1.0)
         groups.append(g)
     return groups
 
 
 def build_optimizer(optimizer_factory, model: nn.Module, encoder_lr_scale: float = 1.0,
-                    encoder_prefix: str = "encoder.", no_decay_keywords=NO_DECAY_KEYWORDS):
+                    encoder_prefix: str = "encoder.", no_decay_keywords=NO_DECAY_KEYWORDS,
+                    classifier_prefix: str | None = None):
     """`optimizer_factory` is a functools.partial (Hydra `_partial_: true`) or an optimizer class."""
     kw = optimizer_factory.keywords if isinstance(optimizer_factory, partial) else {}
     lr = kw.get("lr")
     if lr is None and encoder_lr_scale != 1.0:
         raise ValueError("encoder_lr_scale needs an explicit lr in the optimizer config")
     wd = kw.get("weight_decay", 0.0)
-    groups = param_groups(model, lr, wd, encoder_lr_scale, encoder_prefix, no_decay_keywords)
+    groups = param_groups(model, lr, wd, encoder_lr_scale, encoder_prefix, no_decay_keywords, classifier_prefix)
     for g in groups:
         g.pop("param_names")
     if not groups:

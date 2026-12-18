@@ -1,0 +1,15 @@
+# Label-free pretraining (pretrain=true): SeSy (CoMM with the seasons as modalities), symmetric InfoNCE between the
+# full series of a pixel and each of its seasons, and between the full series and an augmented view of its season
+# composites (needs dataset.composites). Same sampling as ssl_cmc.
+defaults:
+  - ssl_cmc
+  - _self_
+
+_target_: sesy.losses.ssl.SeSySSLObjective
+views:
+  _target_: sesy.data.views.SegViews
+  scale: [0.2, 1.0]
+  ratio: [0.75, 1.3333333333333333]
+  hflip: 0.5
+  vflip: 0.5
+  noise_ratio: 0.02

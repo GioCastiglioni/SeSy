@@ -22,13 +22,14 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.utils.data import Dataset, IterableDataset
 
+from sesy.data.batch import to_model_input
 from sesy.data.collate import collate_sits
 from sesy.data.datasets.series import WithComposites
 from sesy.data.datasets.subset import LabelSubset, load_subset
 from sesy.engine.optim import build_optimizer, build_scheduler
 from sesy.utils.distributed import DistInfo, broadcast_object, cuda_allowed, init_distributed, is_main_process
 from sesy.utils.logger import init_logger
-from sesy.utils.misc import build_loader, count_parameters, seed_everything
+from sesy.utils.misc import autocast, build_loader, count_parameters, seed_everything, to_device
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_DIR = os.path.join(REPO, "configs")
@@ -134,11 +135,15 @@ def build_dataset(cfg: DictConfig, split: str):
     return ds if indices is None else LabelSubset(ds, indices)
 
 
-def make_loader(cfg: DictConfig, ds, train: bool):
+def make_loader(cfg: DictConfig, ds, train: bool, world_size: int = 1):
     bs = cfg.batch_size if train else cfg.get("val_batch_size") or cfg.batch_size
     workers = cfg.num_workers if train else cfg.get("val_num_workers", cfg.num_workers)
+    steps = cfg.task.trainer.get("steps_per_epoch")
+    num_samples = None
+    if train and steps and world_size == 1 and not isinstance(ds, IterableDataset):
+        num_samples = int(steps) * int(bs)  # one pass per epoch: fixed step budgets on label subsets
     return build_loader(ds, batch_size=int(bs), train=train, num_workers=int(workers), collate_fn=collate_sits,
-                        seed=int(cfg.seed), prefetch_factor=cfg.get("prefetch_factor"))
+                        seed=int(cfg.seed), prefetch_factor=cfg.get("prefetch_factor"), num_samples=num_samples)
 
 
 def experiment_name(cfg: DictConfig, choices: dict | None = None, timestamp: str | None = None) -> str:
@@ -211,21 +216,81 @@ def build_objective(cfg: DictConfig, logger) -> nn.Module:
     else:
         logger.warning("the GFM has no pretrained weights")
     decoder = instantiate(cfg.decoder, encoder=encoder, _convert_="all")
+    if cfg.get("init_from"):
+        load_pretrained(decoder, str(cfg.init_from), logger)
     return instantiate(cfg.loss, decoder=decoder, _convert_="all")
+
+
+PRETRAINED = "pretrained.pth"
+NOT_PRETRAINED = ("encoder.", "head.conv_seg.")  # the frozen GFM and the classifier
+
+
+def decoder_state(decoder: nn.Module) -> dict:
+    return {k: v.detach().cpu() for k, v in decoder.state_dict().items() if not k.startswith(NOT_PRETRAINED)}
+
+
+def load_pretrained(decoder: nn.Module, path: str, logger=None) -> None:
+    """Decoder weights of a label-free pretraining (pretrained.pth); the GFM and the classifier are left as built."""
+    state = torch.load(path, map_location="cpu", weights_only=False)["decoder"]
+    missing, unexpected = decoder.load_state_dict(state, strict=False)
+    stray = [k for k in missing if not k.startswith(NOT_PRETRAINED)]
+    if unexpected or stray:
+        raise RuntimeError(f"{path} does not fit the decoder: unexpected {unexpected[:5]}, missing {stray[:5]}")
+    if logger is not None:
+        logger.info(f"decoder initialised from {path} ({len(state)} tensors; classifier random)")
+
+
+@torch.no_grad()
+def recalibrate_bn(decoder: nn.Module, loader, device, dtype, n_batches: int) -> int:
+    """BatchNorm running statistics of the decoder recomputed (cumulative average) on full-series batches."""
+    bns = [m for m in decoder.modules() if isinstance(m, _BatchNorm)]
+    if not bns:
+        return 0
+    saved = [m.momentum for m in bns]
+    for m in bns:
+        m.reset_running_stats()
+        m.momentum = None
+    decoder.train()
+    n = 0
+    for batch in loader:
+        if n >= n_batches:
+            break
+        batch = to_device(batch, device)
+        with autocast(device, dtype):
+            decoder.decode_features(to_model_input(batch, device))
+        n += 1
+    for m, v in zip(bns, saved):
+        m.momentum = v
+    decoder.eval()
+    return n
+
+
+def finish_pretraining(cfg: DictConfig, trainer, logger) -> str:
+    n = recalibrate_bn(trainer.decoder, trainer.train_loader, trainer.device, trainer.dtype,
+                       int(cfg.get("bn_batches") or 200))
+    path = os.path.join(trainer.exp_dir, PRETRAINED)
+    if is_main_process():
+        torch.save({"decoder": decoder_state(trainer.decoder), "config": OmegaConf.to_container(cfg, resolve=True)},
+                   path)
+        logger.info(f"BatchNorm statistics recomputed on {n} full-series batches; decoder saved to {path}")
+    return path
 
 
 def build_trainer(cfg: DictConfig, device, world_size: int, exp_dir: str, logger):
     train_ds = build_dataset(cfg, "train")
-    train_loader = make_loader(cfg, train_ds, train=True)
-    val_loader = make_loader(cfg, build_dataset(cfg, "val"), train=False) if cfg.get("val", True) else None
-    test_loader = make_loader(cfg, build_dataset(cfg, "test"), train=False) if cfg.get("test", True) else None
+    train_loader = make_loader(cfg, train_ds, train=True, world_size=world_size)
+    pretrain = bool(cfg.get("pretrain", False))
+    val_loader, test_loader = (
+        make_loader(cfg, build_dataset(cfg, split), train=False) if cfg.get(split, True) and not pretrain else None
+        for split in ("val", "test"))
     steps = int(cfg.task.trainer.get("steps_per_epoch") or len(train_loader))
 
     objective = build_objective(cfg, logger).to(device)
     logger.info(f"objective {type(objective).__name__}; views {getattr(objective, 'views', None)}")
     optimizer = build_optimizer(instantiate(cfg.optimizer), objective,
                                 encoder_lr_scale=float(cfg.task.get("encoder_lr_scale", 1.0)),
-                                encoder_prefix="decoder.encoder.")
+                                encoder_prefix="decoder.encoder.",
+                                classifier_prefix="decoder.head.conv_seg." if cfg.get("linear_probe") else None)
     module = wrap_ddp(objective, cfg, device, world_size)
     scheduler = build_scheduler(instantiate(cfg.lr_scheduler), optimizer, int(cfg.task.trainer.n_epochs), steps)
     evaluator = instantiate(cfg.task.evaluator)
@@ -233,7 +298,8 @@ def build_trainer(cfg: DictConfig, device, world_size: int, exp_dir: str, logger
         module=module, optimizer=optimizer, lr_scheduler=scheduler, train_loader=train_loader, evaluator=evaluator,
         val_loader=val_loader, test_loader=test_loader, exp_dir=exp_dir, device=device, steps_per_epoch=steps,
         config=cfg, resume=bool(cfg.get("resume", False)), logger=logger,
-        unfreeze_at=float(cfg.get("unfreeze_at") or 0))
+        unfreeze_at=float(cfg.get("unfreeze_at") or 0), linear_probe=float(cfg.get("linear_probe") or 0),
+        unfreeze_warmup=float(cfg.get("unfreeze_warmup") or 0))
 
 
 def run(cfg: DictConfig, choices: dict | None = None) -> dict:
@@ -245,7 +311,10 @@ def run(cfg: DictConfig, choices: dict | None = None) -> dict:
     exp_dir = setup_experiment(cfg, choices)
     logger = init_logger(exp_dir, info.rank)
     logger.info(f"experiment {exp_dir}; rank {info.rank}/{info.world_size}; device {device}")
-    result = build_trainer(cfg, device, info.world_size, exp_dir, logger).fit()
+    trainer = build_trainer(cfg, device, info.world_size, exp_dir, logger)
+    result = trainer.fit()
+    if cfg.get("pretrain") and not result.get("stopped_early"):
+        result["pretrained"] = finish_pretraining(cfg, trainer, logger)
     result["exp_dir"] = exp_dir
     return result
 

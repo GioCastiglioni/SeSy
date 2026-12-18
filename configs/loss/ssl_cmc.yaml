@@ -1,0 +1,8 @@
+# Label-free pretraining (pretrain=true): CMC, symmetric InfoNCE between every pair of seasons of a pixel
+# (sesy.losses.ssl). Pixels: n_anchors per batch, negatives within exclude_radius pixels of the same sample left out.
+_target_: sesy.losses.ssl.CMCObjective
+n_anchors: 1024
+tau: 0.1
+hidden_dim: 512
+out_dim: 128
+exclude_radius: 4.0
