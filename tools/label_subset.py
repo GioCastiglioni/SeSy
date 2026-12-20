@@ -1,6 +1,7 @@
 """Write a label-scarce subset of a split (the selection is described in sesy/data/datasets/subset.py).
 
     python tools/label_subset.py --dataset mtlcc --fraction 0.1 --seed 0 [--split train]
+    python tools/label_subset.py --dataset gb2_biomassters --fraction 0.1 --seed 0 --random   # regression
 
 Class counts come from <cache_root>/<split>_target.npy of the dataset's composite cache (dataset.cache_root,
 dataset.composites.cache_root or the <dataset>_cached config), which lists the split in the order of the raw
@@ -20,7 +21,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from hydra import compose, initialize_config_dir  # noqa: E402
 from omegaconf import OmegaConf  # noqa: E402
 
-from sesy.data.datasets.subset import class_counts, select_subset, subset_spec  # noqa: E402
+from sesy.data.datasets.subset import (N_CHECK, class_counts, random_subset, select_subset,  # noqa: E402
+                                      subset_spec, target_signature)
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CONFIGS = os.path.join(REPO, "configs")
@@ -54,9 +56,12 @@ def main():
     ap.add_argument("--draws", type=int, default=5000)
     ap.add_argument("--min-samples", type=int, default=1, help="samples in which every class must appear")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--random", action="store_true", help="uniform draw from the raw reader (regression targets)")
     args = ap.parse_args()
 
     ds = dataset_cfg(args.dataset)
+    if args.random:
+        return write_random(args, ds)
     num_classes, ignore = int(ds["num_classes"]), ds.get("ignore_index")
     path = os.path.join(cache_root(args.dataset, ds), f"{args.split}_target.npy")
     targets = np.load(path, mmap_mode="r")
@@ -76,6 +81,24 @@ def main():
           f"(median of those draws x{stats['random_median_worst_ratio']:.2f}), JS {stats['js']:.5f} "
           f"(median of all draws {stats['random_median_js']:.5f}); fewest samples of a class: "
           f"{min(stats['samples_per_class'])}")
+
+
+def write_random(args, ds: dict) -> None:
+    from hydra.utils import instantiate
+
+    raw = instantiate(ds, split=args.split, _convert_="all")
+    n = len(raw)
+    idx = random_subset(n, args.fraction, args.seed)
+    check = {str(int(i)): target_signature(raw[int(i)]["target"], int(ds["num_classes"]), ds.get("ignore_index"))
+             for i in np.linspace(0, n - 1, N_CHECK).astype(int)}
+    name = str(ds.get("dataset_name") or args.dataset).lower()
+    out = args.out or os.path.join(REPO, "subsets", f"{name}_{args.split}_{args.fraction * 100:g}pct_s{args.seed}.json")
+    spec = {"dataset": name, "split": args.split, "fraction": args.fraction, "seed": args.seed, "random": True,
+            "indices": [int(i) for i in idx], "check": check, "stats": {"n": len(idx), "N": n}}
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w") as f:
+        json.dump(spec, f)
+    print(f"{out}: {len(idx)} of {n} samples, drawn uniformly")
 
 
 if __name__ == "__main__":

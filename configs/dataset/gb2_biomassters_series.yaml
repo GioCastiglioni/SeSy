@@ -1,0 +1,10 @@
+# BioMassters as series (use with temporal=series). Train samples also carry their season composites for the views
+# of loss=ssl_sesy, computed on the fly from the same tiles (no cache): S2 geometric median, S1 median in dB.
+defaults:
+  - gb2_biomassters
+  - _self_
+
+composites:
+  cache_root: null
+  slot_center: null
+  temporal: season_composite

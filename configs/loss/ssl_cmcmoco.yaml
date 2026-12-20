@@ -1,0 +1,19 @@
+# Label-free pretraining (pretrain=true): CMC with MoCo. The pairs of ssl_cmc (every ordered pair of seasons of a pixel
+# of x0); x0 is augmented once as a view of ssl_vader (a random half of its dates, crop, flips, noise) and its seasons
+# share it, as the original CMC augments the image before splitting it into views. Keys of season t through a momentum copy of the decoder, negatives from a
+# queue of earlier keys of season t (sesy.losses.ssl). Same tau, queue and momentum as ssl_vader and ssl_sesymoco.
+_target_: sesy.losses.ssl.CMCMoCoObjective
+n_anchors: 1024
+tau: 0.07
+hidden_dim: 512
+out_dim: 128
+keep_dates: 0.5
+queue_size: 65536
+momentum: 0.999
+views:
+  _target_: sesy.data.views.SegViews
+  scale: [0.2, 1.0]
+  ratio: [0.75, 1.3333333333333333]
+  hflip: 0.5
+  vflip: 0.5
+  noise_ratio: 0.02

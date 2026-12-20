@@ -94,14 +94,16 @@ def _with_transform(ds, pre):
 
 
 def composites_config(cfg: DictConfig) -> DictConfig:
-    """The config reading the season composites of `cfg.dataset.composites` (cache_root, slot_center, temporal)."""
+    """The config reading the season composites of `cfg.dataset.composites` (cache_root, slot_center, temporal).
+    Without a cache_root, the composites are computed on the fly from the series reader."""
     comp = OmegaConf.to_container(cfg.dataset.composites, resolve=True)
     out = copy.deepcopy(cfg)
     with open_dict(out):
         out.dataset.pop("composites")
-        out.dataset._target_ = "sesy.data.datasets.composites.SeasonComposites"
-        out.dataset.cache_root = comp["cache_root"]
-        out.dataset.slot_center = comp.get("slot_center")
+        if comp.get("cache_root"):
+            out.dataset._target_ = "sesy.data.datasets.composites.SeasonComposites"
+            out.dataset.cache_root = comp["cache_root"]
+            out.dataset.slot_center = comp.get("slot_center")
         out.temporal = OmegaConf.load(os.path.join(CONFIG_DIR, "temporal", f"{comp['temporal']}.yaml"))
     return out
 
@@ -273,6 +275,9 @@ def finish_pretraining(cfg: DictConfig, trainer, logger) -> str:
         torch.save({"decoder": decoder_state(trainer.decoder), "config": OmegaConf.to_container(cfg, resolve=True)},
                    path)
         logger.info(f"BatchNorm statistics recomputed on {n} full-series batches; decoder saved to {path}")
+        last = os.path.join(trainer.exp_dir, "last.pth")
+        if os.path.exists(last):
+            os.remove(last)
     return path
 
 

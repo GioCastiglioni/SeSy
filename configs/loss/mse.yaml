@@ -1,0 +1,5 @@
+# Per-pixel regression (task=regression): MSE on the target standardised with the dataset's target_mean / target_std.
+_target_: sesy.losses.objectives.RegressionObjective
+target_mean: ${dataset.target_mean}
+target_std: ${dataset.target_std}
+lamb: 1.0

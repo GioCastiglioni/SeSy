@@ -14,7 +14,8 @@ from sesy.engine.evaluator import Evaluator
 from sesy.engine.optim import build_optimizer, build_scheduler
 from sesy.engine.trainer import SegTrainer
 from sesy.losses.objectives import CEObjective
-from sesy.losses.ssl import CMCObjective, SeSySSLObjective, VADeRObjective, drop_dates, gather, info_nce, matches
+from sesy.losses.ssl import (CMCMoCoObjective, CMCObjective, SeSyMoCoObjective, SeSySSLObjective, VADeRObjective,
+                             drop_dates, gather, info_nce, matches)
 from sesy.run import decoder_state, load_pretrained, recalibrate_bn
 from tests.helpers import IGNORE, K, make_x, tiny_ltae
 from tests.test_configs import cfg_for
@@ -120,6 +121,63 @@ def test_vader_moves_the_keys_by_momentum_and_fills_the_queue():
     assert "queue" in state and any(k.startswith("key.aggregator.") for k in state)
 
 
+def test_sesy_moco_contrasts_each_season_of_a_view_with_the_other_view():
+    torch.manual_seed(0)
+    obj = SeSyMoCoObjective(tiny_ltae(), views=SegViews(), keep_dates=1.0, queue_size=1000, **SSL).train()
+    x = make_series(B=2, T=7, n_valid=(7, 3))
+    out = obj(x)
+    assert torch.isfinite(out["loss"]) and out["terms"].item() == 10
+    out["loss"].backward()
+    grads = {n: p.grad for n, p in obj.named_parameters() if p.requires_grad}
+    assert all(g is not None for n, g in grads.items() if n.startswith(("proj.", "decoder.aggregator.")))
+    assert not any(n.startswith(("key.", "key_proj.")) for n in grads)
+    filled = int(obj.queue_ptr)
+    assert 0 < filled <= 2 * SSL["n_anchors"] and filled % 2 == 0
+
+
+def test_sesy_moco_weighs_the_full_views_terms_as_all_the_season_terms_of_one_view():
+    torch.manual_seed(0)
+    obj = SeSyMoCoObjective(tiny_ltae(), views=SegViews(), keep_dates=1.0, **SSL).train()
+    calls = []
+
+    def fake(q, k, keep):
+        calls.append(len(calls))
+        return q.sum() * 0.0 + (1.0 if len(calls) == 1 else 0.0)
+
+    obj.moco_term = fake
+    out = obj(make_series(B=2, T=7, n_valid=(7, 3)))
+    assert len(calls) == 10 and math.isclose(out["loss"].item(), 0.5 / 5, rel_tol=1e-6)
+
+
+@pytest.mark.parametrize("views", [None, SegViews()])
+def test_cmc_moco_contrasts_every_ordered_pair_of_seasons_with_momentum_keys(views):
+    torch.manual_seed(0)
+    obj = CMCMoCoObjective(tiny_ltae(), views=views, keep_dates=1.0, queue_size=500, momentum=0.9, **SSL).train()
+    assert obj.queue.shape == (4, 500, SSL["out_dim"])
+    x = make_series(B=2, T=7, n_valid=(7, 3))
+    out = obj(x)
+    assert torch.isfinite(out["loss"]) and out["terms"].item() == 12
+    out["loss"].backward()
+    grads = {n: p.grad for n, p in obj.named_parameters() if p.requires_grad}
+    assert all(g is not None for n, g in grads.items() if n.startswith(("proj.", "decoder.aggregator.")))
+    assert not any(n.startswith(("key.", "key_proj.")) for n in grads)
+    n = SSL["n_anchors"] // 2
+    assert obj.queue_ptr.tolist() == [2 * n, 2 * n, 2 * n, n]  # the second sample has no date in the last season
+    key = obj.key_proj.out.weight.detach().clone()
+    obj(x)
+    assert torch.allclose(obj.key_proj.out.weight, 0.9 * key + 0.1 * obj.proj.out.weight.detach())
+
+
+def test_cmc_moco_drops_dates_before_splitting_the_seasons():
+    torch.manual_seed(0)
+    obj = CMCMoCoObjective(tiny_ltae(), views=SegViews(), keep_dates=0.5, queue_size=500, **SSL).train()
+    seen = []
+    season_views = obj.season_views
+    obj.season_views = lambda x: seen.append(x["slot"]["optical"].ge(0).sum(1).tolist()) or season_views(x)
+    out = obj(make_series(B=2, T=7, n_valid=(7, 3)))
+    assert seen == [[4, 2]] and torch.isfinite(out["loss"]) and 0 < out["terms"].item() <= 12
+
+
 def test_sesy_ssl_needs_the_composites():
     with pytest.raises(KeyError, match="composites"):
         SeSySSLObjective(tiny_ltae(), views=None, **SSL)(make_series(B=2, T=7, n_valid=(7, 7)))
@@ -209,12 +267,15 @@ def test_linear_probe_needs_a_classifier_group(tmp_path):
 
 
 @pytest.mark.parametrize("dataset", ["gb2_pastis_series", "mtlcc_series"])
-@pytest.mark.parametrize("loss", ["ssl_cmc", "ssl_sesy", "ssl_vader"])
+@pytest.mark.parametrize("loss", ["ssl_cmc", "ssl_sesy", "ssl_vader", "ssl_sesymoco", "ssl_cmcmoco"])
 def test_pretraining_configs_compose(dataset, loss):
     cfg = cfg_for(f"dataset={dataset}", "temporal=series", f"loss={loss}", "pretrain=true")
     assert cfg.loss.n_anchors == 1024
-    if loss == "ssl_vader":
-        assert cfg.loss.tau == 0.07 and cfg.loss.queue_size == 65536 and cfg.loss.momentum == 0.999
+    if loss in ("ssl_vader", "ssl_sesymoco"):
+        moco = (cfg.loss.tau, cfg.loss.queue_size, cfg.loss.keep_dates, cfg.loss.momentum)
+        assert moco == (0.07, 65536, 0.5, 0.999)
+    elif loss == "ssl_cmcmoco":
+        assert (cfg.loss.tau, cfg.loss.queue_size, cfg.loss.keep_dates, cfg.loss.momentum) == (0.07, 65536, 0.5, 0.999)
     else:
         assert cfg.loss.tau == 0.1 and cfg.loss.exclude_radius == 4.0
     assert (cfg.loss.get("views") is not None) == (loss != "ssl_cmc")

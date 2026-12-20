@@ -76,7 +76,7 @@ def test_subset_file_only_serves_the_split_it_was_drawn_from(tmp_path):
     assert load_subset(str(path), raw, 4, None) == idx.tolist()
     with pytest.raises(ValueError, match="the split has"):
         load_subset(str(path), raw[:-1], 4, None)
-    with pytest.raises(ValueError, match="other class counts"):
+    with pytest.raises(ValueError, match="other targets"):
         load_subset(str(path), raw[::-1], 4, None)
 
 

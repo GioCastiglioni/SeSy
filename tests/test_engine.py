@@ -77,10 +77,17 @@ def test_sesy_trains_the_fusion_and_never_stores_the_gfm(tmp_path):
 
 
 def test_resume_continues_the_run(tmp_path):
-    t = build_trainer(tmp_path, pipeline="ltae", n_epochs=1)
-    t.fit()
+    t = build_trainer(tmp_path, pipeline="ltae", n_epochs=2, time_budget_hours=1e-9)
+    assert t.fit()["stopped_early"]
     t2 = build_trainer(tmp_path, pipeline="ltae", n_epochs=2, resume=True)
     assert t2.maybe_resume() and t2.start_epoch == 1 and t2.global_step == 3 and t2.best == t.best
+
+
+def test_a_complete_run_drops_last_pth_but_a_pretraining_keeps_it(tmp_path):
+    build_trainer(tmp_path / "a", pipeline="ltae", n_epochs=1).fit()
+    assert not os.path.exists(tmp_path / "a" / "last.pth") and os.path.exists(tmp_path / "a" / "best.pth")
+    build_trainer(tmp_path / "b", pipeline="ltae", n_epochs=1, config={"pretrain": True}).fit()
+    assert os.path.exists(tmp_path / "b" / "last.pth")
 
 
 def test_staged_finetune_freezes_then_trains_the_gfm(tmp_path):

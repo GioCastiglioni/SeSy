@@ -1,0 +1,9 @@
+# Label-free pretraining (pretrain=true): SeSy with MoCo, CoMM with the seasons as modalities over the two views x', x''
+# of VADeR (crop, flips, noise, a random half of the dates each). L = 1/5 [1/2 (L(x', x'') + L(x'', x')) +
+# 1/2 sum_s (L(x'_s, x'') + L(x''_s, x'))]; queries through the decoder, keys through a momentum copy, negatives from one
+# queue of keys of full views (sesy.losses.ssl).
+defaults:
+  - ssl_vader
+  - _self_
+
+_target_: sesy.losses.ssl.SeSyMoCoObjective

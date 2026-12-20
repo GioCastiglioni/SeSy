@@ -26,6 +26,20 @@ def class_counts(target, num_classes: int, ignore_index: int | None = None) -> n
     return counts
 
 
+def target_signature(target, num_classes: int, ignore_index: int | None = None) -> list:
+    """What a subset file stores to recognise a sample: class counts, or the rounded sum of a float target."""
+    t = np.asarray(target)
+    if np.issubdtype(t.dtype, np.floating):
+        return [round(float(np.nansum(t, dtype=np.float64)), 1)]
+    return class_counts(t, num_classes, ignore_index).tolist()
+
+
+def random_subset(n: int, fraction: float, seed: int = 0) -> np.ndarray:
+    """round(fraction * n) samples drawn uniformly (regression targets have no classes to balance)."""
+    k = max(1, int(round(fraction * n)))
+    return np.sort(np.random.default_rng(seed).choice(n, k, replace=False))
+
+
 def _kl(a: np.ndarray, m: np.ndarray) -> np.ndarray:
     pos = a > 0
     return np.where(pos, a * np.log(np.where(pos, a, 1.0) / np.where(pos, m, 1.0)), 0.0).sum(-1)
@@ -96,9 +110,9 @@ def load_subset(path: str, raw, num_classes: int, ignore_index: int | None) -> l
     if spec["stats"]["N"] != len(raw):
         raise ValueError(f"{path} was drawn from {spec['stats']['N']} samples, the split has {len(raw)}")
     for i, ref in spec["check"].items():
-        got = class_counts(raw[int(i)]["target"], num_classes, ignore_index).tolist()
+        got = target_signature(raw[int(i)]["target"], num_classes, ignore_index)
         if got != ref:
-            raise ValueError(f"{path}: sample {i} has other class counts than when the subset was drawn "
+            raise ValueError(f"{path}: sample {i} has other targets than when the subset was drawn "
                              "(another dataset order or labels)")
     return spec["indices"]
 

@@ -1,0 +1,38 @@
+# BioMassters from GEO-Bench-2 (aialliance/biomassters): monthly S2 + S1 composites of one year (September to August),
+# per-pixel above-ground biomass regression in Mg/ha (sesy.data.datasets.geobench2.GB2BioMassters), 256 px tiles,
+# GEO-Bench-2's train/validation/test split (4011/1739/2776). Statistics: GEO-Bench-2 biomassters_stats_satmae.json
+# (train); sar = the mean of its ascending and descending entries, as the reader averages the orbits.
+# Download (never automatic): python tools/download_geobench2.py biomassters --dest ${paths.data_root}/geobench2
+
+_target_: sesy.data.datasets.geobench2.GB2BioMassters
+dataset_name: GB2BioMassters
+root_path: ${paths.data_root}/geobench2/biomassters
+files: null
+download_url: null
+img_size: 256
+multi_modal: true
+fold_config: null
+support_test: true
+reference_date: "2017-09-01"
+max_cloud: 0.5
+nominal_year: 2018
+
+sensors: ["optical", "sar"]
+max_frames: null
+
+ignore_index: -1        # no ignored pixel
+num_classes: 1          # one output channel: the standardised biomass
+classes: [AGB]
+distribution: [1.0]
+target_mean: 64.25      # AGB (Mg/ha) over 500 random training tiles; the model regresses (y - mean) / std
+target_std: 73.61
+
+bands:
+  optical: ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
+  sar: ["VV", "VH"]
+data_mean:
+  optical: [2019.94, 1923.37, 1934.66, 2202.19, 2582.38, 2618.04, 2750.09, 2662.78, 805.90, 607.46]
+  sar: [-10.09, -16.09]
+data_std:
+  optical: [2756.51, 2568.01, 2644.97, 2681.64, 2554.75, 2447.26, 2547.71, 2373.99, 985.14, 834.68]
+  sar: [4.84, 7.35]

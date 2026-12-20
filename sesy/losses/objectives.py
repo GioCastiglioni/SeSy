@@ -75,6 +75,35 @@ class CEObjective(nn.Module):
         return {"loss": self.lamb * ce, "ce": ce.detach()}
 
 
+class StandardisedMSE(nn.Module):
+    """MSE between channel 0 of the output and the target standardised with (mean, std); non-finite targets are
+    left out (0 when none is left)."""
+
+    def __init__(self, mean: float = 0.0, std: float = 1.0):
+        super().__init__()
+        self.mean, self.std = float(mean), float(std)
+
+    def forward(self, out: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        y = (target.float() - self.mean) / self.std
+        valid = torch.isfinite(y)
+        err = (out[:, 0].float() - y)[valid]
+        return (err ** 2).mean() if err.numel() else out.sum() * 0
+
+
+class RegressionObjective(nn.Module):
+    """Per-pixel regression: the 1-channel head predicts the standardised target."""
+
+    def __init__(self, decoder: nn.Module, target_mean: float = 0.0, target_std: float = 1.0, lamb: float = 1.0):
+        super().__init__()
+        self.decoder = decoder
+        self.ce = StandardisedMSE(target_mean, target_std)  # named ce: the trainer scores validation with net.ce
+        self.lamb = float(lamb)
+
+    def forward(self, x: dict, target: torch.Tensor) -> dict:
+        mse = self.ce(self.decoder(x, output_size=target.shape[-2:]), target)
+        return {"loss": self.lamb * mse, "mse": mse.detach()}
+
+
 class _BCLObjective(CEObjective):
     def __init__(self, decoder: nn.Module, ignore_index: int, num_classes: int, views, lamb: float = 1.0,
                  mu: float = 0.3, tau: float = 0.1, hidden_dim: int = 512, out_dim: int = 128,

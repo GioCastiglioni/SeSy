@@ -316,7 +316,8 @@ class SegTrainer(BaseTrainer):
         batch = to_device(batch, self.device)
         x = to_model_input(batch, self.device)
         with autocast(self.device, self.dtype):
-            return self.module(x, batch["target"].long())
+            target = batch["target"]
+            return self.module(x, target if target.is_floating_point() else target.long())
 
     def evaluate(self, loader) -> dict:
         return self.evaluator.evaluate(self.decoder, loader, self.device, criterion=self.net.ce)
@@ -380,8 +381,10 @@ class SegTrainer(BaseTrainer):
                 self.logger.info(f"stopping after epoch {epoch} (time budget); resume with resume=true")
                 return {"best": self.best, "test": None, "stopped_early": True}
         test = self.test() if self.test_loader is not None else None
-        if self.save_full and is_main_process() and os.path.exists(self.path(ckpt.LAST)):
-            os.remove(self.path(ckpt.LAST))  # the run is complete: last.pth (with the optimizer) only served to resume it
+        # The run is complete: last.pth (with the optimizer) only served to resume it. A pretraining keeps it until
+        # sesy.run has saved pretrained.pth.
+        if not (self.config or {}).get("pretrain") and is_main_process() and os.path.exists(self.path(ckpt.LAST)):
+            os.remove(self.path(ckpt.LAST))
         if self.wandb is not None:
             self.wandb.finish()
         return {"best": self.best, "test": test, "stopped_early": False}

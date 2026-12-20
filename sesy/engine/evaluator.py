@@ -25,7 +25,8 @@ from sesy.data.batch import to_model_input
 from sesy.utils.distributed import all_reduce_sum
 from sesy.utils.misc import amp_dtype, autocast, gather_cat, to_device, unwrap
 
-KINDS = ("segmentation", "classification", "multilabel")
+KINDS = ("segmentation", "classification", "multilabel", "regression")
+DENSE = ("segmentation", "regression")
 
 
 def confusion_matrix(pred: torch.Tensor, target: torch.Tensor, num_classes: int,
@@ -197,13 +198,13 @@ def tile_origins(size: int, tile: int) -> list[int]:
 
 def align_logits(logits: torch.Tensor, target: torch.Tensor, kind: str) -> torch.Tensor:
     """Resize segmentation logits to the target grid when they differ."""
-    if kind == "segmentation" and logits.shape[-2:] != target.shape[-2:]:
+    if kind in DENSE and logits.shape[-2:] != target.shape[-2:]:
         logits = F.interpolate(logits, size=target.shape[-2:], mode="bilinear", align_corners=False)
     return logits
 
 
 def prepare_target(target: torch.Tensor, kind: str) -> torch.Tensor:
-    if kind == "multilabel":
+    if kind in ("multilabel", "regression"):
         return target.float()
     return target.long()
 
@@ -211,12 +212,14 @@ def prepare_target(target: torch.Tensor, kind: str) -> torch.Tensor:
 class Evaluator:
     """Evaluates a downstream model `model(x) -> logits` over a loader.
 
-    kind: segmentation | classification | multilabel. Multi-class logits use argmax; a single
-    segmentation logit channel is treated as binary (sigmoid > threshold).
+    kind: segmentation | classification | multilabel | regression. Multi-class logits use argmax; a single
+    segmentation logit channel is treated as binary (sigmoid > threshold). Regression: channel 0 is the target
+    standardised with (target_mean, target_std); RMSE and MAE are in the target's units, over its finite pixels.
     """
 
     def __init__(self, kind: str, num_classes: int, ignore_index: int | None = -1, threshold: float = 0.5,
-                 precision: str = "bf16", max_steps: int | None = None, tile_size: int | None = None):
+                 precision: str = "bf16", max_steps: int | None = None, tile_size: int | None = None,
+                 target_mean: float = 0.0, target_std: float = 1.0):
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {KINDS}, got {kind}")
         self.kind = kind
@@ -226,6 +229,7 @@ class Evaluator:
         self.precision = precision
         self.max_steps = max_steps
         self.tile_size = int(tile_size) if tile_size else None
+        self.target_mean, self.target_std = float(target_mean), float(target_std)
 
     def _predict(self, logits: torch.Tensor) -> torch.Tensor:
         if logits.shape[1] == 1:
@@ -235,7 +239,7 @@ class Evaluator:
     def _forward(self, net, x: dict) -> torch.Tensor:
         H, W = next(iter(x["frames"].values())).shape[-2:]
         t = self.tile_size
-        if self.kind != "segmentation" or t is None or (H <= t and W <= t):
+        if self.kind not in DENSE or t is None or (H <= t and W <= t):
             return net(x)
         logits = count = None
         for i in tile_origins(H, t):
@@ -261,6 +265,7 @@ class Evaluator:
         loss_sum = torch.zeros((), dtype=torch.float64, device=device)
         n = torch.zeros((), dtype=torch.float64, device=device)
         all_scores, all_targets = [], []
+        reg = torch.zeros(3, dtype=torch.float64, device=device)  # squared error, absolute error, pixels
         for i, batch in enumerate(loader):
             if max_steps is not None and i >= max_steps:
                 break
@@ -277,6 +282,10 @@ class Evaluator:
             if self.kind == "multilabel":
                 all_scores.append(torch.sigmoid(logits))
                 all_targets.append(target)
+            elif self.kind == "regression":
+                valid = torch.isfinite(target)
+                err = (logits[:, 0] * self.target_std + self.target_mean - target)[valid].double()
+                reg += torch.stack([(err ** 2).sum(), err.abs().sum(), err.new_tensor(err.numel())])
             else:
                 cm += confusion_matrix(self._predict(logits), target, k, self.ignore_index)
         cm = all_reduce_sum(cm)
@@ -285,6 +294,9 @@ class Evaluator:
             scores = torch.cat(all_scores) if all_scores else torch.zeros(0, k, device=device)
             targets = torch.cat(all_targets) if all_targets else torch.zeros(0, k, device=device)
             metrics = multilabel_metrics(gather_cat(scores.float()), gather_cat(targets.float()), self.threshold)
+        elif self.kind == "regression":
+            sse, sae, npx = all_reduce_sum(reg).tolist()
+            metrics = {"RMSE": math.sqrt(sse / max(npx, 1)), "MAE": sae / max(npx, 1)}
         elif self.kind == "segmentation":
             metrics = segmentation_metrics(cm, self.ignore_index)
         else:
