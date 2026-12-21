@@ -10,8 +10,8 @@ SeSy (CoMM, Dufumier et al., 2025): x0 against each season, and x0 against the c
 together), which can also reward what only the seasons together carry.
 VADeR (Pinheiro et al., 2020): no seasons; two augmented views of x0 (crop, flips, noise and a random subset of its
 dates each), MoCo-style: keys from a momentum copy of the decoder, negatives from a queue of keys of earlier batches.
-SeSy-MoCo: CoMM with the seasons as modalities over the two VADeR views: x' against x'', and the seasons of each view
-against the other view, keys and negatives as in VADeR.
+SeSy-MoCo: CoMM with the seasons as modalities over the two VADeR views: x' against x'', and each full view against
+every season of the other view (the full series, the one used downstream, is the query), keys from the momentum copy.
 CMC-MoCo: CMC with the keys and negatives of MoCo (a momentum copy and a queue of earlier keys per season), as the
 memory bank of the original CMC; views and pairs of seasons as in CMC.
 
@@ -204,6 +204,12 @@ class VADeRObjective(_PixelSSL):
                 pb.mul_(self.momentum).add_(pa.detach(), alpha=1 - self.momentum)
 
     @torch.no_grad()
+    def key_seasons(self, grids, valid, time, season) -> torch.Tensor:
+        """decode_masked through the momentum copies (it only reads aggregator, neck and head)."""
+        key = SimpleNamespace(aggregator=self.key["aggregator"], neck=self.key["neck"], head=self.key["head"])
+        return type(self.decoder).decode_masked(key, grids, valid, time, season, season_masks(), [N_SLOTS])
+
+    @torch.no_grad()
     def keys(self, x: dict, rc: torch.Tensor, size) -> torch.Tensor:
         grids, valid, time, _ = self.decoder.per_date_features(x)
         f = self.key["head"].features(self.key["neck"](self.key["aggregator"](grids, valid, time)))
@@ -252,15 +258,37 @@ class VADeRObjective(_PixelSSL):
 
 class SeSyMoCoObjective(VADeRObjective):
     """SeSy with MoCo: CoMM with the seasons as modalities over the two views x', x'' of VADeR.
-    L = 1/5 [1/2 (L(x', x'') + L(x'', x')) + 1/2 sum_s (L(x'_s, x'') + L(x''_s, x'))], x'_s: x' restricted to the dates
-    of season s (its GFM maps are reused). L(a, b): queries of a through the decoder, keys of the same scene pixels of b
-    through the momentum copies (each term contrasts two views, as the symmetric InfoNCE of CoMM; a season is never
-    contrasted with a pixel-aligned view); negatives: one queue of keys of full views."""
+    L = 1/5 [1/2 (L(x', x'') + L(x'', x')) + 1/2 sum_s (L(x', x''_s) + L(x'', x'_s))], x_s: x restricted to the dates of
+    season s (its GFM maps are reused). L(a, b): queries of the full view a through the decoder, keys of the same scene
+    pixels of b through the momentum copies. Only the full views are queries, so the gradient reaches the full series
+    (the downstream input), which has to tell each season of the other view apart from those of other pixels.
+    Negatives: a queue of full-view keys, and one queue per season for the season keys (as CMC-MoCo)."""
+
+    def __init__(self, decoder: nn.Module, views=None, n_anchors: int = 1024, tau: float = 0.07, hidden_dim: int = 512,
+                 out_dim: int = 128, keep_dates: float = 0.5, queue_size: int = 65536, momentum: float = 0.999):
+        super().__init__(decoder, views, n_anchors, tau, hidden_dim, out_dim, keep_dates, queue_size, momentum)
+        self.register_buffer("season_queue", F.normalize(torch.randn(N_SLOTS, int(queue_size), int(out_dim)), dim=-1))
+        self.register_buffer("season_queue_ptr", torch.zeros(N_SLOTS, dtype=torch.long))
 
     @torch.no_grad()
     def keys_from(self, grids, valid, time, rc, size) -> torch.Tensor:
         f = self.key["head"].features(self.key["neck"](self.key["aggregator"](grids, valid, time)))
         return self.key_proj(gather(f, rc, size)[:, :, None, None]).flatten(1)
+
+    @torch.no_grad()
+    def season_keys(self, grids, valid, time, season, rc, size) -> list[torch.Tensor]:
+        B = valid.shape[0]
+        f = self.key_seasons(grids, valid, time, season)
+        return [self.key_proj(gather(f[s * B:(s + 1) * B], rc, size)[:, :, None, None]).flatten(1)
+                for s in range(N_SLOTS)]
+
+    @torch.no_grad()
+    def enqueue_season(self, k: torch.Tensor, s: int) -> None:
+        K = self.season_queue.shape[1]
+        k = k[-K:]
+        idx = (self.season_queue_ptr[s] + torch.arange(len(k), device=k.device)) % K
+        self.season_queue[s, idx] = k.to(self.season_queue.dtype)
+        self.season_queue_ptr[s] = (self.season_queue_ptr[s] + len(k)) % K
 
     def forward(self, x: dict, target=None) -> dict:
         size = frame_size(x)
@@ -278,8 +306,6 @@ class SeSyMoCoObjective(VADeRObjective):
         g2, v2, t2, s2 = self.decoder.per_date_features(x2)
         q1 = self.project(gather(self.decoder.decode_grids(g1, v1, t1), rc1, size))
         q2 = self.project(gather(self.decoder.decode_grids(g2, v2, t2), rc2, size))
-        fs1 = self.decoder.decode_masked(g1, v1, t1, s1, season_masks(), [N_SLOTS])
-        fs2 = self.decoder.decode_masked(g2, v2, t2, s2, season_masks(), [N_SLOTS])
         p1, p2 = season_presence(s1, v1), season_presence(s2, v2)
 
         training = self.training and torch.is_grad_enabled()
@@ -287,19 +313,21 @@ class SeSyMoCoObjective(VADeRObjective):
             self.momentum_update()
         k1 = self.keys_from(g1, v1, t1, rc1, size)
         k2 = self.keys_from(g2, v2, t2, rc2, size)
+        ks1 = self.season_keys(g1, v1, t1, s1, rc1, size)
+        ks2 = self.season_keys(g2, v2, t2, s2, rc2, size)
 
         terms = [(0.5, self.moco_term(q1, k2, keep)), (0.5, self.moco_term(q2, k1, keep))]
         for s in range(N_SLOTS):
-            qs1 = self.project(gather(fs1[s * B:(s + 1) * B], rc1, size))
-            qs2 = self.project(gather(fs2[s * B:(s + 1) * B], rc2, size))
-            terms.append((0.5, self.moco_term(qs1, k2, keep & p1[sample, s])))
-            terms.append((0.5, self.moco_term(qs2, k1, keep & p2[sample, s])))
+            terms.append((0.5, self.moco_term(q1, ks2[s], keep & p2[sample, s], self.season_queue[s])))
+            terms.append((0.5, self.moco_term(q2, ks1[s], keep & p1[sample, s], self.season_queue[s])))
         terms = [(w, t) for w, t in terms if t is not None]
         if not terms:
             return {"loss": q1.sum() * 0.0, "nce": q1.new_zeros(()), "terms": torch.tensor(0.0)}
         loss = sum(w * t for w, t in terms) / sum(w for w, _ in terms)
         if training:
             self.enqueue(torch.cat([k1[keep], k2[keep]]).float())
+            for s in range(N_SLOTS):
+                self.enqueue_season(torch.cat([ks1[s][keep & p1[sample, s]], ks2[s][keep & p2[sample, s]]]).float(), s)
         return {"loss": loss, "nce": loss.detach(), "terms": torch.tensor(float(len(terms)))}
 
 
@@ -317,12 +345,6 @@ class CMCMoCoObjective(VADeRObjective):
         super().__init__(decoder, views, n_anchors, tau, hidden_dim, out_dim, keep_dates, queue_size, momentum)
         self.register_buffer("queue", F.normalize(torch.randn(N_SLOTS, int(queue_size), int(out_dim)), dim=-1))
         self.register_buffer("queue_ptr", torch.zeros(N_SLOTS, dtype=torch.long))
-
-    @torch.no_grad()
-    def key_seasons(self, grids, valid, time, season) -> torch.Tensor:
-        """decode_masked through the momentum copies (it only reads aggregator, neck and head)."""
-        key = SimpleNamespace(aggregator=self.key["aggregator"], neck=self.key["neck"], head=self.key["head"])
-        return type(self.decoder).decode_masked(key, grids, valid, time, season, season_masks(), [N_SLOTS])
 
     @torch.no_grad()
     def enqueue_season(self, k: torch.Tensor, t: int) -> None:

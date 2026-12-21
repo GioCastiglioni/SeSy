@@ -30,10 +30,11 @@ and the negatives from a queue of 65,536 keys of earlier batches; τ = 0.07.
 |---|---|---|
 | `ssl_vader` (VADeR) | two views `x′`, `x″` of the series | `(x′, x″)`: the same scene pixel in both views |
 | `ssl_cmcmoco` (CMC) | the four seasons of one view, which they share | every ordered pair of seasons `(x_s, x_t)`, s ≠ t; one queue per season |
-| `ssl_sesymoco` (SeSy) | `x′`, `x″` and the four seasons of each | `(x′, x″)`, `(x″, x′)` and each season of a view against the other view, `(x′_s, x″)` and `(x″_s, x′)`: CoMM with the seasons as modalities |
+| `ssl_sesymoco` (SeSy) | `x′`, `x″` and the four seasons of each | `(x′, x″)`, `(x″, x′)` and each view against every season of the other view, `(x′, x″_s)` and `(x″, x′_s)`: CoMM with the seasons as modalities; one queue for full views and one per season |
 
-SeSy's loss is `1/5 [ ½ (L(x′, x″) + L(x″, x′)) + ½ Σ_s (L(x′_s, x″) + L(x″_s, x′)) ]`; a season absent from a
-view drops its terms. At the end of the pretraining, the BatchNorm statistics are recomputed on full series and
+SeSy's loss is `1/5 [ ½ (L(x′, x″) + L(x″, x′)) + ½ Σ_s (L(x′, x″_s) + L(x″, x′_s)) ]`. Only the full views are
+queries; the seasons are keys, from the momentum decoder, so the full series (the downstream input) is the one trained
+to tell apart every season of the other view. A season absent from the key view drops its terms. At the end of the pretraining, the BatchNorm statistics are recomputed on full series and
 the decoder is saved as `pretrained.pth`, without the GFM, the projection head and the output layer.
 
 Two earlier objectives contrast each pixel with the other sampled pixels of the batch (those of the same patch

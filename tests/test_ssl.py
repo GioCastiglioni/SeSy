@@ -121,9 +121,15 @@ def test_vader_moves_the_keys_by_momentum_and_fills_the_queue():
     assert "queue" in state and any(k.startswith("key.aggregator.") for k in state)
 
 
-def test_sesy_moco_contrasts_each_season_of_a_view_with_the_other_view():
+def test_sesy_moco_contrasts_each_full_view_with_the_seasons_of_the_other_view():
     torch.manual_seed(0)
     obj = SeSyMoCoObjective(tiny_ltae(), views=SegViews(), keep_dates=1.0, queue_size=1000, **SSL).train()
+    assert obj.season_queue.shape == (4, 1000, SSL["out_dim"])
+
+    def online_seasons(*args, **kwargs):
+        raise AssertionError("the seasons go through the momentum copy only")
+
+    obj.decoder.decode_masked = online_seasons
     x = make_series(B=2, T=7, n_valid=(7, 3))
     out = obj(x)
     assert torch.isfinite(out["loss"]) and out["terms"].item() == 10
@@ -133,20 +139,24 @@ def test_sesy_moco_contrasts_each_season_of_a_view_with_the_other_view():
     assert not any(n.startswith(("key.", "key_proj.")) for n in grads)
     filled = int(obj.queue_ptr)
     assert 0 < filled <= 2 * SSL["n_anchors"] and filled % 2 == 0
+    seasons = obj.season_queue_ptr.tolist()
+    assert seasons[:3] == [filled] * 3 and 0 < seasons[3] < filled  # the second sample has no date in the last season
 
 
 def test_sesy_moco_weighs_the_full_views_terms_as_all_the_season_terms_of_one_view():
     torch.manual_seed(0)
     obj = SeSyMoCoObjective(tiny_ltae(), views=SegViews(), keep_dates=1.0, **SSL).train()
-    calls = []
+    queues = []
 
-    def fake(q, k, keep):
-        calls.append(len(calls))
-        return q.sum() * 0.0 + (1.0 if len(calls) == 1 else 0.0)
+    def fake(q, k, keep, queue=None):
+        queues.append(queue)
+        return q.sum() * 0.0 + (1.0 if len(queues) == 1 else 0.0)
 
     obj.moco_term = fake
     out = obj(make_series(B=2, T=7, n_valid=(7, 3)))
-    assert len(calls) == 10 and math.isclose(out["loss"].item(), 0.5 / 5, rel_tol=1e-6)
+    assert len(queues) == 10 and math.isclose(out["loss"].item(), 0.5 / 5, rel_tol=1e-6)
+    assert queues[0] is None and queues[1] is None
+    assert all(torch.equal(q, obj.season_queue[i // 2]) for i, q in enumerate(queues[2:]))
 
 
 @pytest.mark.parametrize("views", [None, SegViews()])
