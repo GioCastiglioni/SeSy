@@ -34,7 +34,10 @@ and the negatives from a queue of 65,536 keys of earlier batches; τ = 0.07.
 
 SeSy's loss is `1/5 [ ½ (L(x′, x″) + L(x″, x′)) + ½ Σ_s (L(x′, x″_s) + L(x″, x′_s)) ]`. Only the full views are
 queries; the seasons are keys, from the momentum decoder, so the full series (the downstream input) is the one trained
-to tell apart every season of the other view. A season absent from the key view drops its terms. At the end of the pretraining, the BatchNorm statistics are recomputed on full series and
+to tell apart every season of the other view. A season absent from the key view drops its terms. In general the loss is
+`λ · L_full + (1 − λ) · mean_s L_s` (`full_weight` in the config): `ssl_sesymoco` uses λ = 0.2 (the CoMM weights above),
+and the ablations `ssl_sesylam05` and `ssl_sesylam1` use λ = 0.5 and λ = 1 (the full-view term only, in both directions;
+no season is decoded). At the end of the pretraining, the BatchNorm statistics are recomputed on full series and
 the decoder is saved as `pretrained.pth`, without the GFM, the projection head and the output layer.
 
 Two earlier objectives contrast each pixel with the other sampled pixels of the batch (those of the same patch

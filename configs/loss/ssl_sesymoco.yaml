@@ -8,3 +8,4 @@ defaults:
   - _self_
 
 _target_: sesy.losses.ssl.SeSyMoCoObjective
+full_weight: 0.2  # lambda: weight of the full-view term; the seasons share 1 - lambda (0.2: CoMM weights)

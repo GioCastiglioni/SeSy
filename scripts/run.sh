@@ -12,7 +12,8 @@
 
 # Runs sharing one GPU. RUNS: space-separated <gfm>:<pipeline>:<loss>[:<opt>...][@<GB>], with gfm croma | terramind |
 # dofa | seamo, pipeline ltae | vit, loss ce | mse (regression, DATASET=biomassters_series) | plbcl | sesy | plbcl_series |
-# sesy_series | ssl_cmc | ssl_sesy | ssl_vader | ssl_sesymoco | ssl_cmcmoco.
+# sesy_series | ssl_cmc | ssl_sesy | ssl_vader | ssl_sesymoco | ssl_cmcmoco | ssl_sesylam05 | ssl_sesylam1 (SeSy with
+# lambda 0.5 or 1).
 # Options: ft also trains the GFM; vit_t (default) | vit_n picks the fusion preset of pipeline=vit;
 # init=<cmc|sesy|vader|sesymoco|cmcmoco> starts the L-TAE and UPerNet from that pretraining (LP-FT: LP_FRAC of the steps train only the
 # classifier, then the decoder lr ramps up over WARMUP of the steps); lp trains only the classifier (linear probing).
@@ -106,21 +107,21 @@ for spec in "${SPECS[@]}"; do
     gfm=${f[0]} pipeline=${f[1]} loss=${f[2]} ft="" preset=vit_t init="" lp=""
     case $gfm in croma|terramind|dofa|seamo) ;; *) echo "unknown gfm in $spec"; exit 1 ;; esac
     case $pipeline:$loss in
-        ltae:ce|ltae:mse|ltae:plbcl|ltae:sesy|ltae:plbcl_series|ltae:sesy_series|ltae:ssl_cmc|ltae:ssl_sesy|ltae:ssl_vader|ltae:ssl_sesymoco|ltae:ssl_cmcmoco) ;;
+        ltae:ce|ltae:mse|ltae:plbcl|ltae:sesy|ltae:plbcl_series|ltae:sesy_series|ltae:ssl_cmc|ltae:ssl_sesy|ltae:ssl_vader|ltae:ssl_sesymoco|ltae:ssl_cmcmoco|ltae:ssl_sesylam05|ltae:ssl_sesylam1) ;;
         vit:ce|vit:plbcl|vit:sesy) ;;
         *) echo "unknown pipeline:loss in $spec"; exit 1 ;; esac
     for o in "${f[@]:3}"; do
         case $o in
             ft) ft=1 ;;
             vit_t|vit_n) [ "$pipeline" = vit ] || { echo "$o needs pipeline=vit: $spec"; exit 1; }; preset=$o ;;
-            init=cmc|init=sesy|init=vader|init=sesymoco|init=cmcmoco) init=${o#init=} ;;
+            init=cmc|init=sesy|init=vader|init=sesymoco|init=cmcmoco|init=sesylam05|init=sesylam1) init=${o#init=} ;;
             lp) lp=1 ;;
             *) echo "unknown option $o in $spec"; exit 1 ;;
         esac
     done
     data=("dataset=$DATA_CFG")
     if [[ $DATASET == *_series ]]; then
-        case $loss in ce|mse|plbcl|ssl_cmc|ssl_vader|ssl_sesymoco|ssl_cmcmoco) data+=("~dataset.composites") ;; esac
+        case $loss in ce|mse|plbcl|ssl_cmc|ssl_vader|ssl_sesymoco|ssl_cmcmoco|ssl_sesylam05|ssl_sesylam1) data+=("~dataset.composites") ;; esac
     fi
     if [[ $loss == ssl_* ]]; then
         [ -z "$ft$init$lp" ] && [ "$pipeline" = ltae ] || { echo "$spec: pretraining takes no options"; exit 1; }

@@ -259,14 +259,20 @@ class VADeRObjective(_PixelSSL):
 class SeSyMoCoObjective(VADeRObjective):
     """SeSy with MoCo: CoMM with the seasons as modalities over the two views x', x'' of VADeR.
     L = 1/5 [1/2 (L(x', x'') + L(x'', x')) + 1/2 sum_s (L(x', x''_s) + L(x'', x'_s))], x_s: x restricted to the dates of
-    season s (its GFM maps are reused). L(a, b): queries of the full view a through the decoder, keys of the same scene
+    season s (its GFM maps are reused). In general L = full_weight * L_full + (1 - full_weight) * mean_s L_s, with
+    L_full = 1/2 (L(x', x'') + L(x'', x')) and L_s = 1/2 (L(x', x''_s) + L(x'', x'_s)): full_weight 0.2 gives the CoMM
+    weights above, 1 the full-view term only (a symmetric VADeR; the seasons are not decoded). L(a, b): queries of the full view a through the decoder, keys of the same scene
     pixels of b through the momentum copies. Only the full views are queries, so the gradient reaches the full series
     (the downstream input), which has to tell each season of the other view apart from those of other pixels.
     Negatives: a queue of full-view keys, and one queue per season for the season keys (as CMC-MoCo)."""
 
     def __init__(self, decoder: nn.Module, views=None, n_anchors: int = 1024, tau: float = 0.07, hidden_dim: int = 512,
-                 out_dim: int = 128, keep_dates: float = 0.5, queue_size: int = 65536, momentum: float = 0.999):
+                 out_dim: int = 128, keep_dates: float = 0.5, queue_size: int = 65536, momentum: float = 0.999,
+                 full_weight: float = 0.2):
         super().__init__(decoder, views, n_anchors, tau, hidden_dim, out_dim, keep_dates, queue_size, momentum)
+        if not 0 <= full_weight <= 1:
+            raise ValueError(f"full_weight must be in [0, 1], got {full_weight}")
+        self.full_weight = float(full_weight)
         self.register_buffer("season_queue", F.normalize(torch.randn(N_SLOTS, int(queue_size), int(out_dim)), dim=-1))
         self.register_buffer("season_queue_ptr", torch.zeros(N_SLOTS, dtype=torch.long))
 
@@ -313,22 +319,28 @@ class SeSyMoCoObjective(VADeRObjective):
             self.momentum_update()
         k1 = self.keys_from(g1, v1, t1, rc1, size)
         k2 = self.keys_from(g2, v2, t2, rc2, size)
-        ks1 = self.season_keys(g1, v1, t1, s1, rc1, size)
-        ks2 = self.season_keys(g2, v2, t2, s2, rc2, size)
-
-        terms = [(0.5, self.moco_term(q1, k2, keep)), (0.5, self.moco_term(q2, k1, keep))]
-        for s in range(N_SLOTS):
-            terms.append((0.5, self.moco_term(q1, ks2[s], keep & p2[sample, s], self.season_queue[s])))
-            terms.append((0.5, self.moco_term(q2, ks1[s], keep & p1[sample, s], self.season_queue[s])))
-        terms = [(w, t) for w, t in terms if t is not None]
-        if not terms:
+        full = [t for t in (self.moco_term(q1, k2, keep), self.moco_term(q2, k1, keep)) if t is not None]
+        seasonal = []
+        with_seasons = self.full_weight < 1
+        if with_seasons:
+            ks1 = self.season_keys(g1, v1, t1, s1, rc1, size)
+            ks2 = self.season_keys(g2, v2, t2, s2, rc2, size)
+            for s in range(N_SLOTS):
+                seasonal.append(self.moco_term(q1, ks2[s], keep & p2[sample, s], self.season_queue[s]))
+                seasonal.append(self.moco_term(q2, ks1[s], keep & p1[sample, s], self.season_queue[s]))
+            seasonal = [t for t in seasonal if t is not None]
+        parts = [(self.full_weight, full), (1 - self.full_weight, seasonal)]
+        parts = [(w, torch.stack(ts).mean()) for w, ts in parts if ts and w > 0]
+        if not parts:
             return {"loss": q1.sum() * 0.0, "nce": q1.new_zeros(()), "terms": torch.tensor(0.0)}
-        loss = sum(w * t for w, t in terms) / sum(w for w, _ in terms)
+        loss = sum(w * t for w, t in parts) / sum(w for w, _ in parts)
         if training:
             self.enqueue(torch.cat([k1[keep], k2[keep]]).float())
-            for s in range(N_SLOTS):
-                self.enqueue_season(torch.cat([ks1[s][keep & p1[sample, s]], ks2[s][keep & p2[sample, s]]]).float(), s)
-        return {"loss": loss, "nce": loss.detach(), "terms": torch.tensor(float(len(terms)))}
+            if with_seasons:
+                for s in range(N_SLOTS):
+                    self.enqueue_season(torch.cat([ks1[s][keep & p1[sample, s]],
+                                                   ks2[s][keep & p2[sample, s]]]).float(), s)
+        return {"loss": loss, "nce": loss.detach(), "terms": torch.tensor(float(len(full) + len(seasonal)))}
 
 
 class CMCMoCoObjective(VADeRObjective):

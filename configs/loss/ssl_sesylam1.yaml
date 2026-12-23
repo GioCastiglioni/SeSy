@@ -1,0 +1,6 @@
+# Ablation of SeSy (ssl_sesymoco, lambda 0.2): lambda 1.0, the full-view term only, a symmetric VADeR; no season is decoded.
+defaults:
+  - ssl_sesymoco
+  - _self_
+
+full_weight: 1.0
