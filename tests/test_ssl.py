@@ -143,7 +143,7 @@ def test_sesy_moco_contrasts_each_full_view_with_the_seasons_of_the_other_view()
     assert seasons[:3] == [filled] * 3 and 0 < seasons[3] < filled  # the second sample has no date in the last season
 
 
-@pytest.mark.parametrize("full_weight", [0.2, 0.5])
+@pytest.mark.parametrize("full_weight", [0.0, 0.2, 0.5, 0.85])
 def test_sesy_moco_weighs_the_full_views_term_by_full_weight(full_weight):
     torch.manual_seed(0)
     obj = SeSyMoCoObjective(tiny_ltae(), views=SegViews(), keep_dates=1.0, full_weight=full_weight, **SSL).train()
@@ -296,12 +296,12 @@ def test_linear_probe_needs_a_classifier_group(tmp_path):
 
 
 @pytest.mark.parametrize("dataset", ["gb2_pastis_series", "mtlcc_series"])
-@pytest.mark.parametrize("loss", ["ssl_cmc", "ssl_sesy", "ssl_vader", "ssl_sesymoco", "ssl_cmcmoco", "ssl_sesylam05",
-                                  "ssl_sesylam1"])
+@pytest.mark.parametrize("loss", ["ssl_cmc", "ssl_sesy", "ssl_vader", "ssl_sesymoco", "ssl_cmcmoco", "ssl_sesylam0",
+                                  "ssl_sesylam05", "ssl_sesylam085", "ssl_sesylam1"])
 def test_pretraining_configs_compose(dataset, loss):
     cfg = cfg_for(f"dataset={dataset}", "temporal=series", f"loss={loss}", "pretrain=true")
     assert cfg.loss.n_anchors == 1024
-    if loss in ("ssl_vader", "ssl_sesymoco", "ssl_sesylam05", "ssl_sesylam1"):
+    if loss in ("ssl_vader", "ssl_sesymoco", "ssl_sesylam0", "ssl_sesylam05", "ssl_sesylam085", "ssl_sesylam1"):
         moco = (cfg.loss.tau, cfg.loss.queue_size, cfg.loss.keep_dates, cfg.loss.momentum)
         assert moco == (0.07, 65536, 0.5, 0.999)
     elif loss == "ssl_cmcmoco":

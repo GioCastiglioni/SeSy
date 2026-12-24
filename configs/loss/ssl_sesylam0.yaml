@@ -1,0 +1,6 @@
+# Ablation of SeSy (ssl_sesymoco, lambda 0.2): lambda 0, only the full view against the seasons of the other view.
+defaults:
+  - ssl_sesymoco
+  - _self_
+
+full_weight: 0.0
